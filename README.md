@@ -8,7 +8,7 @@
   <img src="assets/shot-pill-zh.png" alt="折叠后的贴边数字药丸" width="60">
 </p>
 
-当前版本：**v0.8** ・ License：[MIT](LICENSE)
+当前版本：**v0.9** ・ License：[MIT](LICENSE)
 
 **最快上手（推荐）**：点击本仓库页面上方的 **Releases / 发行版** 入口，下载最新的 `QuadTodo-v*-win64-portable.zip`，解压后双击 `QuadTodo.bat` —— 内置运行时，无需安装 Python。
 
