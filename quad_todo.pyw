@@ -2,9 +2,12 @@
 置顶、无边框、自动折叠贴边（鼠标移上去展开），数据纯本地（脚本同目录 tasks.json）。
 用法：双击运行；`python quad_todo.pyw --smoke` 为自检模式；
 `--collapsed` 启动即折叠成贴边药丸（开机自启命令自带，手动双击不带、仍开完整窗）；
-`--watchdog-check` 为看门狗短命检查模式（计划任务触发：判活→读取证日志→该拉就拉→即退）。
+`--watchdog-check` 为看门狗短命检查模式（计划任务触发：判活→读取证日志→该拉就拉→即退）；
+`--data <path>` 用指定数据文件启动（测试/截图的演示实例：数据、取证日志、互斥三件
+随之隔离，与真实 tasks.json 及其常驻实例互不干扰）。
 """
 import ctypes
+import hashlib
 import json
 import os
 import subprocess
@@ -41,6 +44,98 @@ QUADS = [
     (3, "紧急不重要", "#2874a6", "想办法少做"),
     (4, "不紧急不重要", "#7f8c8d", "尽量不做"),
 ]
+
+# ---------------------------------------------------------------- 界面文案（P-025：中/英双语，设置弹窗切换）
+# zh 为唯一事实键集；en 与 zh 键集必须一一对应（smoke 有键集奇偶校验 + EN 无 CJK 残留审计）。
+# 药丸纯数字（P-017）天然免译；静态控件换语言走 apply_language()，行菜单/空态/归档行
+# 本就每次重建，refresh 自动跟随。
+_STR = {
+    "zh": {
+        "app_title": "四象限待办",
+        "q1": "重要且紧急", "q1_hint": "立即做",
+        "q2": "重要不紧急", "q2_hint": "排时间做",
+        "q3": "紧急不重要", "q3_hint": "想办法少做",
+        "q4": "不紧急不重要", "q4_hint": "尽量不做",
+        "btn_collapse": "—", "btn_auto": "自动", "btn_arch": "箱", "btn_quit": "✕",
+        "tip_collapse": "折叠到屏幕边缘",
+        "tip_auto": "鼠标离开时自动折叠/展开",
+        "tip_arch": "归档箱：收纳完成/告一段落的任务",
+        "tip_quit": "退出",
+        "menu_toggle": "折叠 / 展开", "menu_settings": "设置…", "menu_quit": "退出",
+        "row_edit": "编辑…", "row_move": "移动到",
+        "row_archive": "归档（收进归档箱）", "row_delete": "删除",
+        "edit_title": "编辑任务", "edit_prompt": "任务内容：",
+        "save": "保存", "cancel": "取消",
+        "set_title": "设置",
+        "set_autostart": "开机自启（登录后自动运行，缩成右缘药丸）",
+        "set_watchdog": "看门狗保活（进程意外死亡后自动拉起）",
+        "set_lang": "English UI（界面显示英文）",
+        "set_wd_state": "看门狗任务状态（以任务计划程序为准）：{state}",
+        "wd_on": "已注册", "wd_off": "未注册", "wd_fail": "查询失败",
+        "close": "关闭", "save_fail": "写入失败：{e}",
+        "arch_title": "归档箱",
+        "arch_help": "↩ 恢复到原象限 · ✕ 彻底删除",
+        "arch_clear": "清空全部",
+        "arch_empty": "空。在任务上右键 → 归档，完成的事就收进这里。",
+        "arch_restore": "恢复到原象限", "arch_delete": "彻底删除",
+        "clear_title": "清空归档",
+        "clear_confirm": "彻底删除全部 {n} 条归档任务？不可恢复。",
+        "empty_hint": "点右上角 ＋ 添加：{hint}",
+    },
+    "en": {
+        "app_title": "Quad Todo",
+        "q1": "Urgent & Important", "q1_hint": "Do it now",
+        "q2": "Important, Not Urgent", "q2_hint": "Schedule it",
+        "q3": "Urgent, Not Important", "q3_hint": "Minimize it",
+        "q4": "Neither Urgent nor Important", "q4_hint": "Avoid it",
+        "btn_collapse": "—", "btn_auto": "Auto", "btn_arch": "Arch", "btn_quit": "✕",
+        "tip_collapse": "Collapse to the screen edge",
+        "tip_auto": "Auto collapse/expand on mouse leave",
+        "tip_arch": "Archive: park finished or on-hold tasks",
+        "tip_quit": "Quit",
+        "menu_toggle": "Collapse / Expand", "menu_settings": "Settings…", "menu_quit": "Quit",
+        "row_edit": "Edit…", "row_move": "Move to",
+        "row_archive": "Archive", "row_delete": "Delete",
+        "edit_title": "Edit Task", "edit_prompt": "Task:",
+        "save": "Save", "cancel": "Cancel",
+        "set_title": "Settings",
+        "set_autostart": "Run at login (starts collapsed as the edge pill)",
+        "set_watchdog": "Watchdog (relaunch after unexpected death)",
+        "set_lang": "English UI（界面显示英文）",
+        "set_wd_state": "Watchdog task status (per Task Scheduler): {state}",
+        "wd_on": "registered", "wd_off": "not registered", "wd_fail": "query failed",
+        "close": "Close", "save_fail": "Write failed: {e}",
+        "arch_title": "Archive",
+        "arch_help": "↩ Restore to quadrant · ✕ Delete forever",
+        "arch_clear": "Clear all",
+        "arch_empty": "Empty. Right-click a task → Archive to park finished items here.",
+        "arch_restore": "Restore to quadrant", "arch_delete": "Delete forever",
+        "clear_title": "Clear Archive",
+        "clear_confirm": "Permanently delete all {n} archived tasks? This cannot be undone.",
+        "empty_hint": "Click ＋ in a quadrant corner to add: {hint}",
+    },
+}
+
+_LANG = "zh"      # 当前界面语言（App 初始化按 settings.ui_lang / 系统 locale 决定；模块级，全部弹窗共用）
+
+
+def tr(key):
+    """取当前语言文案。缺键回落中文、再回落键名——半翻译永不抛错。"""
+    return _STR.get(_LANG, _STR["zh"]).get(key) or _STR["zh"].get(key) or key
+
+
+def detect_lang_code(langid):
+    """纯函数：LANGID 主语言位（低 10 位）→ 界面语言。中文族→zh，其余一律 en（海外默认英文）。"""
+    return "zh" if (int(langid) & 0x3FF) == 0x04 else "en"
+
+
+def system_lang():
+    """读系统界面语言（GetUserDefaultUILanguage）；查询失败回落 zh（存量中文用户现状不变）。"""
+    try:
+        return detect_lang_code(ctypes.windll.kernel32.GetUserDefaultUILanguage())
+    except Exception:
+        return "zh"
+
 W, H = 680, 440
 PILL_H = 64           # 药丸高：两行数字（红区=0 时单行仍垂直居中）；宽按"99+"实测自适应（self.pill_w）
 PILL_HOT_FG = "#e74c3c"  # 红区数字：提亮版红区色（#c0392b 在深底 #2f3640 上对比不足）
@@ -394,6 +489,23 @@ def run_watchdog_check():
     return 0
 
 
+# ---------------------------------------------------------------- 演示实例隔离（--data：测试/截图专用，绝不触碰真实件）
+
+def parse_data_arg(argv):
+    """纯函数：取 `--data <path>` 的路径；未提供或缺路径返回 None（正常实例）。"""
+    if "--data" not in argv:
+        return None
+    i = argv.index("--data")
+    return argv[i + 1] if i + 1 < len(argv) else None
+
+
+def demo_mutex_name(data_path):
+    """演示实例互斥名按数据路径派生：与生产互斥（真实 tasks.json 那枚）互不干扰，
+    多个演示实例之间也可并存。同一路径天然去重（同数据文件仍然防双开）。"""
+    digest = hashlib.md5(os.path.abspath(data_path).encode("utf-8")).hexdigest()[:10]
+    return f"quad_todo_demo_{digest}"
+
+
 class EditDialog(tk.Toplevel):
     """主题化编辑弹窗，替代 tkinter 自带的古董输入弹窗（无主题 + 默认羽毛图标，P-016）。
     OK 后 self.result = 输入原文（调用方自行 strip 判空），取消 = None。
@@ -418,10 +530,10 @@ class EditDialog(tk.Toplevel):
         self.ent.pack(fill="x", pady=(4, 14), ipady=3)
         btns = tk.Frame(self, bg="#f2f3f5")
         btns.pack(fill="x", padx=16, pady=(0, 14))
-        ok = tk.Label(btns, text="保存", bg="#2f3640", fg="white",
+        ok = tk.Label(btns, text=tr("save"), bg="#2f3640", fg="white",
                       font=(FONT, 10), padx=18, pady=3, cursor="hand2")
         ok.pack(side="right")
-        no = tk.Label(btns, text="取消", bg="#e4e6e9", fg="#333333",
+        no = tk.Label(btns, text=tr("cancel"), bg="#e4e6e9", fg="#333333",
                       font=(FONT, 10), padx=18, pady=3, cursor="hand2")
         no.pack(side="right", padx=(0, 8))
 
@@ -473,7 +585,7 @@ class SettingsDialog(tk.Toplevel):
         super().__init__(app.root)
         self.app = app
         self.withdraw()
-        self.title("设置")
+        self.title(tr("set_title"))
         self.configure(bg="#f2f3f5")
         self.resizable(False, False)
         self.transient(app.root)
@@ -483,7 +595,7 @@ class SettingsDialog(tk.Toplevel):
         body.pack(fill="both", expand=True, padx=16, pady=(14, 8))
 
         self.var_as = tk.BooleanVar(value=autostart_enabled())
-        self.chk_as = tk.Checkbutton(body, text="开机自启（登录后自动运行，缩成右缘药丸）",
+        self.chk_as = tk.Checkbutton(body, text=tr("set_autostart"),
                                      variable=self.var_as, bg="#f2f3f5", fg="#333333",
                                      activebackground="#f2f3f5", font=(FONT, 10),
                                      anchor="w", highlightthickness=0,
@@ -491,37 +603,72 @@ class SettingsDialog(tk.Toplevel):
         self.chk_as.pack(fill="x")
 
         self.var_wd = tk.BooleanVar(value=app.watchdog_enabled)
-        self.chk_wd = tk.Checkbutton(body, text="看门狗保活（进程意外死亡后自动拉起）",
+        self.chk_wd = tk.Checkbutton(body, text=tr("set_watchdog"),
                                      variable=self.var_wd, bg="#f2f3f5", fg="#333333",
                                      activebackground="#f2f3f5", font=(FONT, 10),
                                      anchor="w", highlightthickness=0,
                                      command=self._apply_watchdog)
         self.chk_wd.pack(fill="x", pady=(6, 0))
 
+        # 界面语言（P-025）：勾=英文。存 settings.ui_lang，勾选即生效并全局重刷文案；
+        # 演示实例（--data）里切换只写演示数据文件，生产件零触碰
+        self.var_lang = tk.BooleanVar(value=(_LANG == "en"))
+        self.chk_lang = tk.Checkbutton(body, text=tr("set_lang"),
+                                       variable=self.var_lang, bg="#f2f3f5", fg="#333333",
+                                       activebackground="#f2f3f5", font=(FONT, 10),
+                                       anchor="w", highlightthickness=0,
+                                       command=self._apply_lang)
+        self.chk_lang.pack(fill="x", pady=(6, 0))
+
         try:
-            wd_ok = watchdog_task_registered()
+            self._wd_ok = watchdog_task_registered()
         except Exception:
-            wd_ok = None
-        state = {True: "已注册", False: "未注册", None: "查询失败"}[wd_ok]
-        tk.Label(body, text=f"看门狗任务状态（以任务计划程序为准）：{state}",
-                 bg="#f2f3f5", fg="#999999", font=(FONT, 8), wraplength=300,
-                 justify="left", anchor="w").pack(fill="x", pady=(2, 0))
+            self._wd_ok = None
+        self.lbl_state = tk.Label(body, text=self._wd_state_text(),
+                                  bg="#f2f3f5", fg="#999999", font=(FONT, 8), wraplength=300,
+                                  justify="left", anchor="w")
+        self.lbl_state.pack(fill="x", pady=(2, 0))
 
         self.lbl_hint = tk.Label(body, text="", bg="#f2f3f5", fg="#c0392b",
                                  font=(FONT, 8), wraplength=300,
                                  justify="left", anchor="w")
         self.lbl_hint.pack(fill="x", pady=(2, 0))
 
-        no = tk.Label(self, text="关闭", bg="#e4e6e9", fg="#333333",
-                      font=(FONT, 10), padx=18, pady=3, cursor="hand2")
-        no.pack(side="bottom", anchor="e", padx=16, pady=(0, 12))
-        no.bind("<Button-1>", lambda e: self.destroy())
+        self.lbl_close = tk.Label(self, text=tr("close"), bg="#e4e6e9", fg="#333333",
+                                  font=(FONT, 10), padx=18, pady=3, cursor="hand2")
+        self.lbl_close.pack(side="bottom", anchor="e", padx=16, pady=(0, 12))
+        self.lbl_close.bind("<Button-1>", lambda e: self.destroy())
         self.bind("<Escape>", lambda e: self.destroy())
+
+    def _wd_state_text(self):
+        state = {True: tr("wd_on"), False: tr("wd_off"), None: tr("wd_fail")}[self._wd_ok]
+        return tr("set_wd_state").format(state=state)
+
+    def _retext(self):
+        """语言切换后重刷弹窗自身文案（勾选即切换，弹窗不关）。
+        语言勾选框文案不随语言变——"English UI" 本身就是切换目标的名字；
+        lbl_hint 是写失败的临时红字，生命周期到下次操作为止，不追换语言。"""
+        self.title(tr("set_title"))
+        self.chk_as.configure(text=tr("set_autostart"))
+        self.chk_wd.configure(text=tr("set_watchdog"))
+        self.chk_lang.configure(text=tr("set_lang"))
+        self.lbl_state.configure(text=self._wd_state_text())
+        self.lbl_close.configure(text=tr("close"))
+
+    def _apply_lang(self):
+        new = "en" if self.var_lang.get() else "zh"
+        if new == _LANG:
+            return
+        globals()["_LANG"] = new
+        self.app.settings["ui_lang"] = new
+        self.app.save()
+        self.app.apply_language()
+        self._retext()
 
     def _fail(self, var, e):
         # 写失败即回弹勾选框，让它永远反映系统真实态；错误留在弹窗内红字提示
         var.set(not var.get())
-        self.lbl_hint.configure(text=f"写入失败：{e}")
+        self.lbl_hint.configure(text=tr("save_fail").format(e=e))
 
     def _apply_autostart(self):
         try:
@@ -564,6 +711,9 @@ class App:
         self.data = load_data()
         self.settings = self.data.setdefault("settings", {})       # 工具内开关（看门狗），随 tasks.json 持久化
         self.watchdog_enabled = bool(self.settings.get("watchdog_enabled", False))
+        global _LANG
+        _lang_saved = self.settings.get("ui_lang")
+        _LANG = _lang_saved if _lang_saved in _STR else system_lang()   # P-025：设置优先，未设随系统 locale
         self.tasks = self.data["tasks"]
         self.collapsed = False
         self._editing = False          # 有输入框/对话框打开时暂停自动折叠
@@ -573,6 +723,8 @@ class App:
         self._ptr_at_collapse = None   # 上次折叠时的指针位置：没挪动就不自动展开
         self.quads = []                # [{id, canvas, inner, name_lbl, ...}]
         self._view = "quads"           # "quads" 四象限 | "arch" 归档箱
+        self._retextable = []          # (文案键, 静态控件) 表：apply_language 一键重刷（P-025）
+        self._pending_pill_geo = False # P-024：collapse 后 geometry 收敛哨（到位即撤）
         self._add_cancel = None        # 正在打开的快速添加输入框的取消函数
         self._top_hwnd = None          # 主窗顶层 HWND（惰性解析，topmost 自愈用，P-020）
         self._band_loss_logged = False  # 带掉取证日志的每事件闩（健康拍复位，防洪）
@@ -584,7 +736,7 @@ class App:
         self.f_done = tkfont.Font(family=FONT, size=10, overstrike=1)
         self.f_small = tkfont.Font(family=FONT, size=9)
 
-        root.title("四象限待办")
+        root.title(tr("app_title"))
         root.overrideredirect(True)
         root.attributes("-topmost", True)
         root.attributes("-alpha", 0.94)
@@ -631,23 +783,25 @@ class App:
         h.pack_propagate(False)
         self.header = h
 
-        t = tk.Label(h, text="四象限待办", bg="#2f3640", fg="white", font=self.f_title)
+        t = tk.Label(h, text=tr("app_title"), bg="#2f3640", fg="white", font=self.f_title)
         t.pack(side="left", padx=10)
         self._bind_drag(h)
         self._bind_drag(t)
+        self._retextable.append(("app_title", t))
 
-        for text, cmd, tip in (("—", self.collapse, "折叠到屏幕边缘"),
-                               ("自动", self._toggle_auto, "鼠标离开时自动折叠/展开"),
-                               ("箱", self._toggle_arch, "归档箱：收纳完成/告一段落的任务"),
-                               ("✕", self.quit, "退出")):
-            b = tk.Label(h, text=text, bg="#2f3640", fg="#bbbbbb",
+        for key, cmd, tip in (("btn_collapse", self.collapse, "tip_collapse"),
+                              ("btn_auto", self._toggle_auto, "tip_auto"),
+                              ("btn_arch", self._toggle_arch, "tip_arch"),
+                              ("btn_quit", self.quit, "tip_quit")):
+            b = tk.Label(h, text=tr(key), bg="#2f3640", fg="#bbbbbb",
                          font=self.f_small, padx=8, cursor="hand2")
             b.pack(side="right")
             b.bind("<Button-1>", lambda e, c=cmd: c())
-            self._tip(b, tip)
-            if text == "自动":
+            self._tip(b, lambda k=tip: tr(k))
+            self._retextable.append((key, b))
+            if key == "btn_auto":
                 self.auto_btn = b
-            elif text == "箱":
+            elif key == "btn_arch":
                 self.arch_btn = b
 
         self._update_auto_btn()
@@ -671,10 +825,10 @@ class App:
             head = tk.Frame(cell, bg=color, height=24)
             head.pack(side="top", fill="x")
             head.pack_propagate(False)
-            nl = tk.Label(head, text=name, bg=color, fg="white",
+            nl = tk.Label(head, text=tr(f"q{qid}"), bg=color, fg="white",
                           font=self.f_title, cursor="hand2")
             nl.pack(side="left", padx=8)
-            self._tip(nl, hint)
+            self._tip(nl, lambda k=qid: tr(f"q{k}_hint"))
             add = tk.Label(head, text="＋", bg=color, fg="white",
                            font=self.f_title, cursor="hand2", padx=6)
             add.pack(side="right")
@@ -739,9 +893,20 @@ class App:
 
     def _build_menu(self):
         self.ctx_menu = self._new_menu()
-        self.ctx_menu.add_command(label="折叠 / 展开", command=lambda: self.expand() if self.collapsed else self.collapse())
-        self.ctx_menu.add_command(label="设置…", command=self._open_settings)
-        self.ctx_menu.add_command(label="退出", command=self.quit)
+        self.ctx_menu.add_command(label=tr("menu_toggle"), command=lambda: self.expand() if self.collapsed else self.collapse())
+        self.ctx_menu.add_command(label=tr("menu_settings"), command=self._open_settings)
+        self.ctx_menu.add_command(label=tr("menu_quit"), command=self.quit)
+
+    def apply_language(self):
+        # P-025：切语言重刷全部静态文案。动态站点（行菜单/空态提示/归档行）本就每次
+        # 重建，refresh() 自动跟随；tooltip 惰性取词（悬停时 tr），无需处理。
+        self.root.title(tr("app_title"))
+        for key, w in self._retextable:
+            w.configure(text=tr(key))
+        self.ctx_menu.entryconfigure(0, label=tr("menu_toggle"))
+        self.ctx_menu.entryconfigure(1, label=tr("menu_settings"))
+        self.ctx_menu.entryconfigure(2, label=tr("menu_quit"))
+        self.refresh()
 
     def _open_settings(self):
         # P-014/P-016 教训同款：阻塞式弹窗用 try/finally 管 _editing，
@@ -767,17 +932,18 @@ class App:
             self._menu_open = False
 
     def _tip(self, widget, text):
+        # text 可传 str 或 callable（P-025：传 lambda: tr(key) 则悬停时取词，切语言即跟随）
         tip = tk.Toplevel(self.root)
         tip.withdraw()
         tip.overrideredirect(True)
         self._tips.append(tip)
-        lbl = tk.Label(tip, text=text, bg="#333", fg="white",
+        lbl = tk.Label(tip, text=text() if callable(text) else text, bg="#333", fg="white",
                        font=self.f_small, padx=6, pady=2)
 
         def enter(_):
             if self.collapsed:
                 return
-            lbl.configure(text=text)
+            lbl.configure(text=text() if callable(text) else text)
             tip.deiconify()
             tip.wm_geometry(f"+{widget.winfo_rootx()}+{widget.winfo_rooty() - 24}")
             tip.attributes("-topmost", True)
@@ -809,9 +975,9 @@ class App:
             mine = [t for t in self.tasks
                     if t["quad"] == q["id"] and not t.get("archived")]
             undone = sum(1 for t in mine if not t["done"])
-            q["name_lbl"].configure(text=f"{q['name']}  {undone and undone or ''}".strip())
+            q["name_lbl"].configure(text=f"{tr('q%d' % q['id'])}  {undone and undone or ''}".strip())
             if not mine:
-                tk.Label(q["inner"], text=f"点右上角 ＋ 添加：{q['hint']}",
+                tk.Label(q["inner"], text=tr("empty_hint").format(hint=tr(f"q{q['id']}_hint")),
                          bg="white", fg="#b8bdc2", font=self.f_small,
                          pady=10).pack(side="top", fill="x")
             for t in mine:
@@ -836,15 +1002,15 @@ class App:
 
     def _row_menu(self, event, task):
         m = self._new_menu()
-        m.add_command(label="编辑…", command=lambda: self._edit(task))
+        m.add_command(label=tr("row_edit"), command=lambda: self._edit(task))
         sub = self._new_menu(m)
-        for qid, name, color, _ in QUADS:
+        for qid, _name, _color, _hint in QUADS:
             if qid != task["quad"]:
-                sub.add_command(label=name, command=lambda q=qid: self._move(task, q))
-        m.add_cascade(label="移动到", menu=sub)
+                sub.add_command(label=tr(f"q{qid}"), command=lambda q=qid: self._move(task, q))
+        m.add_cascade(label=tr("row_move"), menu=sub)
         m.add_separator()
-        m.add_command(label="归档（收进归档箱）", command=lambda: self._archive(task))
-        m.add_command(label="删除", command=lambda: self._delete(task))
+        m.add_command(label=tr("row_archive"), command=lambda: self._archive(task))
+        m.add_command(label=tr("row_delete"), command=lambda: self._delete(task))
         self._popup(m, event.x_root, event.y_root)
 
     def _toggle(self, task):
@@ -857,7 +1023,7 @@ class App:
             return
         self._editing = True
         try:
-            dlg = EditDialog(self.root, "编辑任务", "任务内容：", task["title"])
+            dlg = EditDialog(self.root, tr("edit_title"), tr("edit_prompt"), task["title"])
             dlg.show()
             dlg.wait_window()      # 阻塞到弹窗关闭，期间 after 定时器照常服务
             new = dlg.result
@@ -902,8 +1068,8 @@ class App:
             return
         self._editing = True
         self.root.attributes("-topmost", False)
-        ok = messagebox.askyesno("清空归档",
-                                 f"彻底删除全部 {n} 条归档任务？不可恢复。",
+        ok = messagebox.askyesno(tr("clear_title"),
+                                 tr("clear_confirm").format(n=n),
                                  parent=self.root)
         self.root.attributes("-topmost", True)
         self._editing = False
@@ -931,13 +1097,16 @@ class App:
         body = tk.Frame(self.root, bg="#f7f7f8")
         bar = tk.Frame(body, bg="#f7f7f8")
         bar.pack(side="top", fill="x")
-        tk.Label(bar, text="归档箱", bg="#f7f7f8", fg="#444",
-                 font=self.f_title).pack(side="left", padx=8, pady=4)
-        tk.Label(bar, text="↩ 恢复到原象限 · ✕ 彻底删除", bg="#f7f7f8",
-                 fg="#999999", font=self.f_small).pack(side="left", padx=4)
-        clr = tk.Label(bar, text="清空全部", bg="#f7f7f8", fg="#c0392b",
+        t1 = tk.Label(bar, text=tr("arch_title"), bg="#f7f7f8", fg="#444",
+                      font=self.f_title)
+        t1.pack(side="left", padx=8, pady=4)
+        t2 = tk.Label(bar, text=tr("arch_help"), bg="#f7f7f8",
+                      fg="#999999", font=self.f_small)
+        t2.pack(side="left", padx=4)
+        clr = tk.Label(bar, text=tr("arch_clear"), bg="#f7f7f8", fg="#c0392b",
                        font=self.f_small, cursor="hand2", padx=8)
         clr.pack(side="right")
+        self._retextable += [("arch_title", t1), ("arch_help", t2), ("arch_clear", clr)]
         clr.bind("<Button-1>", self._arch_clear)
         wrap = tk.Frame(body, bg="white")
         wrap.pack(side="top", fill="both", expand=True, padx=4, pady=(0, 4))
@@ -963,7 +1132,7 @@ class App:
         items.sort(key=lambda t: t.get("archived_at", ""), reverse=True)
         if not items:
             tk.Label(self.arch_inner,
-                     text="空。在任务上右键 → 归档，完成的事就收进这里。",
+                     text=tr("arch_empty"),
                      bg="white", fg="#b8bdc2", font=self.f_small,
                      pady=10).pack(side="top", fill="x")
         for t in items:
@@ -973,7 +1142,7 @@ class App:
         row = tk.Frame(self.arch_inner, bg="white")
         row.pack(side="top", fill="x")
         q = self.qmap.get(task["quad"])
-        tk.Label(row, text=q["name"], bg=q["color"], fg="white",
+        tk.Label(row, text=tr(f"q{q['id']}"), bg=q["color"], fg="white",
                  font=self.f_small, padx=4).pack(side="left", padx=(6, 4), pady=3)
         lbl = tk.Label(row, text=task["title"], bg="white", fg="#555555",
                        font=self.f_task, anchor="w")
@@ -991,8 +1160,8 @@ class App:
 
     def _arch_menu(self, event, task):
         m = self._new_menu()
-        m.add_command(label="恢复到原象限", command=lambda: self._arch_restore(task))
-        m.add_command(label="彻底删除", command=lambda: self._arch_delete(task))
+        m.add_command(label=tr("arch_restore"), command=lambda: self._arch_restore(task))
+        m.add_command(label=tr("arch_delete"), command=lambda: self._arch_delete(task))
         self._popup(m, event.x_root, event.y_root)
 
     # ---------- 快速添加 ----------
@@ -1070,6 +1239,7 @@ class App:
         sw = self.root.winfo_screenwidth()
         w = int(self.pill_w)
         self.root.geometry(f"{w}x{PILL_H}+{sw - w}+{self._pos[1]}")  # 贴死右缘：边缘热区无限宽（P-017）
+        self._pending_pill_geo = True   # P-024：这一枪 geometry 可能被吞（开机自启路径），收敛哨兜底
         self.header.pack_forget()
         self.body.pack_forget()
         self.body_arch.pack_forget()
@@ -1084,6 +1254,7 @@ class App:
         if not self.collapsed:
             return
         self.collapsed = False
+        self._pending_pill_geo = False   # 已展开，收敛哨作废
         self.pill.pack_forget()
         self.header.pack(side="top", fill="x")
         self._apply_view()
@@ -1174,12 +1345,27 @@ class App:
             else:
                 self._pos = [nx, ny]
 
+    def _converge_pill_geo(self):
+        # P-024 开机大药丸：--collapsed 自启（含看门狗 --revived 复活）在 mainloop 前
+        # 连发两枪 geometry（_restore_pos 全窗 → collapse 药丸），开机时段（会话/桌面
+        # 尚未就绪）第二枪可能被系统吞掉——窗口滞留 680x440 全窗尺寸、只剩药丸内容。
+        # 探针实测会话中途手动 --collapsed 不复现，属开机窗口期特有；对策与 P-023 clamp
+        # 同款收敛式：不到位就整串重发（250ms 一拍），到位即撤哨，健康路径零扰动。
+        w = int(self.pill_w)
+        if self.root.winfo_width() == w and self.root.winfo_height() == PILL_H:
+            self._pending_pill_geo = False
+            return
+        sw = self.root.winfo_screenwidth()
+        self.root.geometry(f"{w}x{PILL_H}+{sw - w}+{self._pos[1]}")
+
     def _poll(self):
         # topmost 重申有 z 序副作用（主窗插回 topmost 带顶），拖动/对话框/右键菜单期间
         # 跳过，tooltip 映射中也跳过——否则会把 tooltip 压到主窗之下（deepl-quick P-016 同款教训）。
-        # clamp 移动几何同样不碰交互中的窗口，共用同一守卫块。
+        # clamp/P-024 收敛哨同样动几何，不碰交互中的窗口，共用同一守卫块。
         if not self._pressing and not self._editing and not self._menu_open \
                 and not any(t.winfo_ismapped() for t in self._tips):
+            if self.collapsed and self._pending_pill_geo:
+                self._converge_pill_geo()
             self._ensure_topmost()
             self._clamp_into_screen()
         if self.auto.get() and not self._menu_open and not self._editing and not self._pressing:
@@ -1371,18 +1557,92 @@ def run_smoke():
     check("clamp negative", _clamp_xy(-50, -20, 400, 600, 1920, 1080) == (0, 0))
     check("clamp oversized window", _clamp_xy(100, 100, 2000, 1200, 1920, 1080) == (0, 0))
 
-    # 10 UI 冒烟：临时数据构造 App（--smoke 分支 500ms 自毁），验证真实 tasks.json 未触碰
+    # 12 P-025 文案与演示实例纯函数
+    check("STR key parity zh/en", set(_STR["zh"]) == set(_STR["en"]))
+    check("tr fallback unknown key", tr("__no_such_key__") == "__no_such_key__")
+    check("detect lang zh", detect_lang_code(0x0804) == "zh" and detect_lang_code(0x0404) == "zh")
+    check("detect lang en", detect_lang_code(0x0409) == "en" and detect_lang_code(0x0407) == "en"
+          and detect_lang_code(0x0000) == "en")
+    check("parse --data", parse_data_arg(["x", "--data", "p.json"]) == "p.json"
+          and parse_data_arg(["--collapsed", "--data", "d.json"]) == "d.json")
+    check("parse --data absent", parse_data_arg(["--collapsed"]) is None
+          and parse_data_arg(["--data"]) is None)
+    check("demo mutex stable+distinct", demo_mutex_name(DATA_FILE) == demo_mutex_name(DATA_FILE)
+          and demo_mutex_name(DATA_FILE) != demo_mutex_name(DATA_FILE + ".demo")
+          and demo_mutex_name(DATA_FILE).startswith("quad_todo_demo_"))
+
+    # 10 UI 冒烟：临时数据构造 App，验证真实 tasks.json 未触碰；
+    # 顺带单测 P-024 收敛哨（吞枪→重发 / 到位→撤哨 / expand→撤哨）
     import hashlib
+    import re
     h_before = hashlib.sha256(h0).hexdigest() if h0 is not None else "(absent)"
     root = tk.Tk()
-    App(root)
-    root.mainloop()
+    app = App(root)
+    sent = []
+    orig_geo = root.geometry
+    root.geometry = lambda s=None: (sent.append(s), orig_geo(s))[1] if s is not None else orig_geo()
+    app.collapse()                       # 真实 collapse 路径（哨已在），模拟「吞枪」：宽度停在全窗
+    app.root.winfo_width = lambda: W
+    app.root.winfo_height = lambda: H
+    app._converge_pill_geo()
+    expect_geo = f"{int(app.pill_w)}x{PILL_H}+{root.winfo_screenwidth() - int(app.pill_w)}+{app._pos[1]}"
+    check("P-024 resend on mismatch", len(sent) == 2 and sent[-1] == expect_geo
+          and app._pending_pill_geo is True)          # 未到位：哨保持，下一拍再试
+    app.root.winfo_width = lambda: int(app.pill_w)
+    app.root.winfo_height = lambda: PILL_H
+    app._converge_pill_geo()
+    check("P-024 clears on converged", app._pending_pill_geo is False and len(sent) == 2)
+    app._pending_pill_geo = True
+    app.expand()
+    check("P-024 expand disarms", app._pending_pill_geo is False)
+    root.destroy()
     try:
         with open(real_data, "rb") as f:
             h_after = hashlib.sha256(f.read()).hexdigest()
     except OSError:
         h_after = "(absent)"
     check("real tasks.json untouched", h_before == h_after)
+
+    # 13 EN 无 CJK 残留审计（P-025）：ui_lang=en 演示数据构造第二个 App，遍历全部控件/
+    # 菜单条目/tooltip/标题；设置与编辑弹窗构造即审（不 show、不闪窗）。语言勾选框文案
+    # "English UI（界面显示英文）" 中英同文，豁免。
+    with open(DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump({"window": {},
+                   "settings": {"ui_lang": "en", "watchdog_enabled": False},
+                   "tasks": []}, f)
+    cjk = re.compile(r"[\u4e00-\u9fff]")
+    root2 = tk.Tk()
+    app2 = App(root2)
+    texts = []
+
+    def walk(w):
+        if isinstance(w, (tk.Label, tk.Checkbutton, tk.Button)):
+            texts.append(str(w.cget("text")))
+        elif isinstance(w, Menu):
+            try:
+                for i in range(w.index("end") + 1):
+                    if w.type(i) != "separator":
+                        texts.append(str(w.entrycget(i, "label")))
+            except tk.TclError:
+                pass
+        for c in w.winfo_children():
+            walk(c)
+
+    walk(root2)
+    texts.append(root2.title())
+    dlg_s = SettingsDialog(app2)
+    walk(dlg_s)
+    texts.append(dlg_s.title())
+    dlg_e = EditDialog(root2, tr("edit_title"), tr("edit_prompt"), "x")
+    walk(dlg_e)
+    texts.append(dlg_e.title())
+    dlg_s.destroy()
+    dlg_e.destroy()
+    root2.destroy()
+    exempt = {tr("set_lang")}
+    check("EN audit no CJK residue", len(texts) > 20
+          and not any(cjk.search(t) for t in texts if t and t not in exempt))
+    globals()["_LANG"] = "zh"            # 还原，不影响同进程后续断言
 
     passed = sum(1 for _n, ok in results if ok)
     for name, ok in results:
@@ -1394,8 +1654,17 @@ def run_smoke():
 def main():
     if "--watchdog-check" in sys.argv:      # 短命检查模式：不写 startup 行（会污染末行判据）
         sys.exit(run_watchdog_check())
+    data_path = parse_data_arg(sys.argv)
+    mutex_name = SINGLE_INSTANCE_MUTEX
+    if data_path:
+        # 演示实例（测试/截图，P-006 数据隔离纪律）：数据文件、取证日志、互斥三件全部
+        # 隔离到自己的命名空间，绝不触碰真实 tasks.json / qt_exit.log / 生产互斥。
+        global DATA_FILE, CRASH_LOG
+        DATA_FILE = os.path.abspath(data_path)
+        CRASH_LOG = DATA_FILE + ".exit.log"
+        mutex_name = demo_mutex_name(DATA_FILE)
     _crashlog("startup (revived)" if "--revived" in sys.argv else "startup")
-    if not acquire_single_instance():
+    if not acquire_single_instance(mutex_name):
         _crashlog("exit: mutex busy (another instance already running)")
         return                   # 已有实例在跑（自启的那枚药丸就在右缘）——静默退出
     try:

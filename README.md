@@ -1,13 +1,11 @@
 # QuadTodo
 
-> 桌面四象限（艾森豪威尔矩阵）待办小窗 — 置顶、可折叠贴边、纯本地、零依赖。
-> A pinned, collapsible Eisenhower-matrix to-do widget for Windows. Pure tkinter, zero dependencies.
+> 桌面四象限（艾森豪威尔矩阵）待办小窗 — 置顶、可折叠贴边、纯本地、零依赖、中英双语界面。
+> A pinned, collapsible Eisenhower-matrix to-do widget for Windows. Pure tkinter, zero dependencies, bilingual UI (中文 / English).
 
 <p align="center">
-  <img src="assets/hero.png" alt="QuadTodo：主界面与桌面贴边小药丸" width="100%">
-</p>
-<p align="center">
-  <img src="assets/ui.png" alt="QuadTodo 主界面" width="684">
+  <img src="assets/shot-main-zh.png" alt="QuadTodo 主界面：四象限待办" width="620"><br>
+  <img src="assets/shot-pill-zh.png" alt="折叠后的贴边数字药丸" width="60">
 </p>
 
 当前版本：**v0.8** ・ License：[MIT](LICENSE)
@@ -23,11 +21,14 @@
 
 > 国内镜像：[gitee.com/geekkkk404/quad-todo](https://gitee.com/geekkkk404/quad-todo)（Actions 自动同步，发行版同步发布）。Issue 请统一到 GitHub 提交。
 
+[**English →**](#english)
+
 ## 特性
 
 - **四象限管理**：重要/紧急二维分类，红/橙/蓝/灰四色分区，右键拖移象限
 - **桌面常驻**：置顶无边框小窗；鼠标离开约 0.75 秒自动折叠成贴边药丸（显示待办数与红区数），移上去展开；指针静止时不弹跳，拖动中不折叠
-- **置顶自愈**：全屏应用覆盖、睡眠唤醒、RDP 重连等导致窗口被盖住后，后台自动恢复置顶（含「置顶位还在但窗口被埋住」的系统级盲区，取证日志留痕）
+- **中英双语界面**：首次运行随系统语言自动选择（非中文系统默认英文），标题栏右键 → 设置… → 「English UI」勾选即切换
+- **置顶自愈**：全屏应用覆盖、睡眠唤醒、RDP 重连等导致窗口被盖住或跑出屏幕后，后台自动恢复置顶并钳回屏内（含「置顶位还在但窗口被埋住」的系统级盲区，取证日志留痕）
 - **工具内设置**：标题栏右键 → 设置…，开机自启、看门狗保活（进程意外死亡后自动拉活）勾选即生效
 - **完整任务操作**：快速添加、勾选完成、双击编辑、右键菜单（编辑/移动/归档/删除）
 - **归档箱**：收纳完成的任务，支持恢复到原象限、彻底删除、一键清空
@@ -47,6 +48,7 @@
 - **左键勾选**完成（划线保留）；**双击**编辑；**右键** → 编辑 / 移动到其他象限 / 归档 / 删除。
 - **归档**：右键任务 → 归档，任务收进归档箱不再显示；标题栏 **箱** 打开归档箱，每条 ↩ 恢复到原象限、✕ 彻底删除，右上角"清空全部"带确认弹窗。
 - 标题栏 **—** 立即折叠；**自动**（绿=开）控制悬停自动展开/离开自动折叠；拖住标题栏移动位置；**右键标题栏** → 设置… / 退出；**✕** 退出。
+- **切英文**：右键标题栏 → 设置… → 勾选「English UI」，立即生效。
 - 滚轮在列表内滚动查看更多任务。
 
 ## 数据与备份
@@ -63,8 +65,50 @@
 ## 自定义
 
 - 窗口默认尺寸：`quad_todo.pyw` 顶部 `W, H`
-- 象限名称/颜色/提示语：`QUADS` 列表
+- 界面文案（中/英）：`_STR` 字典；象限颜色：`QUADS` 列表
+- 测试/截图隔离实例：`python quad_todo.pyw --data <path>`（数据、取证日志、互斥三件隔离，绝不触碰真实 `tasks.json`）
 - 自检模式：`python quad_todo.pyw --smoke`
+
+## English
+
+QuadTodo is a pinned, borderless Eisenhower-matrix (four-quadrant) to-do widget for Windows.
+It always stays on top, auto-collapses into a tiny numeric pill at the screen edge when the
+mouse leaves, and keeps all data in a single local JSON file. Pure Python standard library
+(tkinter), zero third-party dependencies.
+
+<p align="center">
+  <img src="assets/shot-main-en.png" alt="QuadTodo main window: four quadrants" width="620"><br>
+  <img src="assets/shot-pill-en.png" alt="Collapsed edge pill" width="60">
+</p>
+
+### Quick start
+
+1. Open the **Releases** page (button at the top of this repo page) and download the latest
+   `QuadTodo-v*-win64-portable.zip` — the runtime is bundled, no Python needed. Unzip and
+   double-click `QuadTodo.bat`.
+2. Or run from source: download `quad_todo.pyw`, double-click (Python 3.8+ required,
+   standard library only).
+3. Gitee mirror (China): <https://gitee.com/geekkkk404/quad-todo/releases>
+
+### Features
+
+- **Four quadrants** (Eisenhower matrix): Urgent/Important color-coded zones, right-click to move tasks
+- **Edge pill**: auto-collapses to a tiny pill showing pending/red-zone counts; hover to expand
+- **Bilingual UI**: auto-follows the system language on first run (non-Chinese systems default to
+  English); switch anytime via right-click title bar → Settings… → "English UI"
+- **Self-healing**: re-asserts always-on-top after fullscreen apps / sleep-wake / RDP reconnects,
+  clamps itself back on-screen after resolution changes, and a watchdog scheduled task revives the
+  process after an unexpected death (opt-in, in Settings)
+- **Settings in-app**: autostart at login + watchdog, right-click the title bar → Settings…
+- **Tasks**: quick-add, check off, double-click to edit, right-click menu (edit / move / archive / delete)
+- **Archive box**: park finished tasks, restore or delete forever
+- **Local-only**: a single `tasks.json` next to the script — put the folder in OneDrive/Nutstore to sync
+- **Lightweight**: ~28 MB idle memory, zero dependencies
+
+### Data & feedback
+
+All tasks live in `tasks.json` next to the script (plain JSON, easy to back up).
+Issues: <https://github.com/geekkkk404/quad-todo/issues>
 
 ## 发布新版本（维护者）
 

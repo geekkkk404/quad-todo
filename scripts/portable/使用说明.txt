@@ -9,3 +9,17 @@ QuadTodo 绿色免安装版使用说明
 5. 升级：下载新版压缩包解压后，把旧的 tasks.json 复制到新文件夹即可保留所有任务。
 
 问题反馈：https://github.com/geekkkk404/quad-todo/issues
+
+English
+=======
+1. Extract the whole folder to any normal directory (e.g. D:\QuadTodo; avoid C:\Program Files).
+2. Double-click QuadTodo.bat — the widget appears at the top-right of your desktop.
+   Nothing to install: the Python runtime is bundled.
+3. Interface language: right-click the title bar -> "Settings..." -> tick "English UI".
+   Autostart and watchdog are configured in the same dialog.
+4. Your tasks live in tasks.json next to quad_todo.pyw. Back up that one file to back up
+   everything; put the folder into OneDrive/Nutstore and it syncs across machines.
+5. Upgrading: unzip the new package and copy your old tasks.json into the new folder.
+
+Feedback: https://github.com/geekkkk404/quad-todo/issues
+
