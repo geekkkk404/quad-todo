@@ -85,6 +85,9 @@ DATA_FILE = os.path.join(APP_DIR, "tasks.json")
 
 RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"  # 开机自启落点（HKCU，免管理员）
 AUTOSTART_NAME = "QuadTodo"                                      # Run 键值名（任务管理器「启动应用」页显示这个名字）
+_XDG_CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+XDG_AUTOSTART_FILE = os.path.join(_XDG_CONFIG, "autostart", "quad-todo.desktop")        # Linux 自启落点（M3）
+_SYSTEM_AUTOSTART_FILE = "/etc/xdg/autostart/quad-todo.desktop"   # 系统级同名条目（Freedesktop 规范）
 if IS_WINDOWS:
     CRASH_LOG = os.path.join(tempfile.gettempdir(), "qt_exit.log")   # 取证日志（deepl-quick U-006 同机制）
 else:
@@ -244,13 +247,14 @@ def pick_font_family(root):
 
 
 def _motif_undecorate(win):
-    """向 WM 写 _MOTIF_WM_HINTS(flags=2, decorations=0) 去窗口装饰（P-027 方案 A 主窗）。
-    ctypes 直调 libX11（标准库纪律不破；format=32 数据必须 4 字节对齐→c_uint32 数组，
-    P-020 ctypes 纪律同族）。三条硬教训入码：①调用前窗必须已物化（winfo_id 在映射前
-    是占位 id，调用方先 update()）；②属性必须写 WM 托管 wrapper——沿 parent 链
-    XQueryTree 爬到根的直接子窗（探针 F「找对 id」教训的 ctypes 版）；③X 异步错误
-    Python except 接不住且默认 handler 杀进程——给 ctypes 自己的 X 连接装吞错 handler
-    （Xlib 错误处理器按连接隔离，不影响 Tk 连接），最坏退化＝带标题栏，无害。"""
+    """向 WM 写 _MOTIF_WM_HINTS(flags=2, decorations=0) 去窗口装饰（P-028 修复版）。
+    三条 X11 现实入码（探针 M 全链路实锤）：①调用前窗必须已物化（调用方先 update()）；
+    ②写入目标＝「winfo_id 的直接父窗」＝Tk 的 wrapper——X11 顶层窗是三层结构
+    （mutter frames 窗 > Tk wrapper > 内窗），此前一路爬到根直接子窗＝爬过头写到了
+    mutter 的 frames 窗上，而 mutter 读的是 Tk wrapper→标题栏永不去除；③Xlib 的
+    format=32 数据按 long（64 位）读取，缓冲必须 c_ulong（c_uint32 会栈越读出垃圾，
+    P-020 ctypes 纪律同族）；X 异步错误 except 接不住→吞错 handler 按连接隔离兜底。
+    Tk wrapper 在藏/亮循环中稳定不重建（探针 M 实锤）→init 写一次永久生效。"""
     try:
         x11 = ctypes.CDLL("libX11.so.6")
         x11.XOpenDisplay.restype = ctypes.c_void_p
@@ -263,7 +267,7 @@ def _motif_undecorate(win):
                                    ctypes.POINTER(ctypes.c_uint)]
         x11.XChangeProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
                                         ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
-                                        ctypes.POINTER(ctypes.c_uint32), ctypes.c_int]
+                                        ctypes.POINTER(ctypes.c_ulong), ctypes.c_int]
         x11.XFlush.argtypes = [ctypes.c_void_p]
         x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
         dpy = x11.XOpenDisplay(None)
@@ -274,23 +278,20 @@ def _motif_undecorate(win):
         _swallow = _ErrCb(lambda _d, _e: 1)
         x11.XSetErrorHandler(_swallow)
         try:
-            # 沿 parent 链上爬：parent==root 的那一层就是 WM 托管 wrapper
-            cur = int(win.winfo_id())
-            for _ in range(5):
-                rt, pa = ctypes.c_ulong(), ctypes.c_ulong()
-                kids = ctypes.POINTER(ctypes.c_ulong)()
-                nk = ctypes.c_uint()
-                if not x11.XQueryTree(dpy, cur, ctypes.byref(rt), ctypes.byref(pa),
-                                      ctypes.byref(kids), ctypes.byref(nk)):
-                    return
-                if kids:
-                    x11.XFree(kids)
-                if pa.value == rt.value:
-                    break
-                cur = pa.value
+            rt, pa = ctypes.c_ulong(), ctypes.c_ulong()
+            kids = ctypes.POINTER(ctypes.c_ulong)()
+            nk = ctypes.c_uint()
+            if not x11.XQueryTree(dpy, int(win.winfo_id()), ctypes.byref(rt),
+                                  ctypes.byref(pa), ctypes.byref(kids), ctypes.byref(nk)):
+                return
+            if kids:
+                x11.XFree(kids)
+            wrapper = pa.value
+            if not wrapper or wrapper == rt.value:
+                return        # 无 WM 托管（OR 窗）：本就无装饰，不写
             motif = x11.XInternAtom(dpy, b"_MOTIF_WM_HINTS", False)
-            data = (ctypes.c_uint32 * 5)(2, 0, 0, 0, 0)   # flags=2 装饰位, decorations=0
-            x11.XChangeProperty(dpy, cur, motif, motif, 32, 0, data, 5)
+            data = (ctypes.c_ulong * 5)(2, 0, 0, 0, 0)   # flags=2 装饰位, decorations=0
+            x11.XChangeProperty(dpy, wrapper, motif, motif, 32, 0, data, 5)
             x11.XFlush(dpy)
         finally:
             x11.XCloseDisplay(dpy)
@@ -472,9 +473,24 @@ def _autostart_cmd():
     return f'"{exe}" "{os.path.abspath(__file__)}" --collapsed'
 
 
+def _xdg_autostart_content(exe=None, script=None):
+    """Freedesktop Autostart .desktop 内容（纯函数，smoke 可测）。Exec 双引号包路径
+    （与 Windows _autostart_cmd 同形）；--collapsed 使登录启动直呈药丸。"""
+    exe = exe or sys.executable
+    script = script or os.path.abspath(__file__)
+    return ('[Desktop Entry]\nType=Application\nName=QuadTodo\n'
+            f'Exec="{exe}" "{script}" --collapsed\n'
+            'Terminal=false\nStartupNotify=false\n')
+
+
 def autostart_enabled(key_path=RUN_KEY_PATH):
     if not IS_WINDOWS:
-        return False             # M3：Linux 落 ~/.config/autostart/quad-todo.desktop（唯一事实源=文件存在且 Hidden!=true）
+        # 唯一事实源=用户级 .desktop 存在且未被 Hidden 屏蔽（Freedesktop 规范，P-022 同判法）
+        try:
+            with open(XDG_AUTOSTART_FILE, encoding="utf-8") as f:
+                return not any(ln.strip() == "Hidden=true" for ln in f)
+        except OSError:
+            return False
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ) as k:
             winreg.QueryValueEx(k, AUTOSTART_NAME)
@@ -484,17 +500,29 @@ def autostart_enabled(key_path=RUN_KEY_PATH):
 
 
 def autostart_enable(key_path=RUN_KEY_PATH):
-    """upsert：键不存在则建；文件移动后重新保存一次设置即自愈。"""
+    """upsert：条目不存在则建；文件移动后重新保存一次设置即自愈。"""
     if not IS_WINDOWS:
-        return                   # M3：Linux 落 XDG autostart .desktop
+        os.makedirs(os.path.dirname(XDG_AUTOSTART_FILE), exist_ok=True)
+        with open(XDG_AUTOSTART_FILE, "w", encoding="utf-8") as f:
+            f.write(_xdg_autostart_content())
+        return
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path) as k:
         winreg.SetValueEx(k, AUTOSTART_NAME, 0, winreg.REG_SZ, _autostart_cmd())
 
 
 def autostart_disable(key_path=RUN_KEY_PATH):
-    """幂等：键或值不存在时静默成功。"""
+    """幂等：条目不存在时静默成功；检测到系统级同名条目则以用户级 Hidden=true 覆盖禁用
+    （Freedesktop Autostart 规范的个人目录高优先级语义）。"""
     if not IS_WINDOWS:
-        return                   # M3：Linux 同上
+        try:
+            os.remove(XDG_AUTOSTART_FILE)
+        except OSError:
+            pass
+        if os.path.exists(_SYSTEM_AUTOSTART_FILE):
+            os.makedirs(os.path.dirname(XDG_AUTOSTART_FILE), exist_ok=True)
+            with open(XDG_AUTOSTART_FILE, "w", encoding="utf-8") as f:
+                f.write(_xdg_autostart_content() + "Hidden=true\n")
+        return
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as k:
             winreg.DeleteValue(k, AUTOSTART_NAME)
@@ -902,6 +930,81 @@ class SettingsDialog(tk.Toplevel):
         self.grab_set()
 
 
+class PseudoMenu(tk.Toplevel):
+    """Linux 伪菜单（P-027/M3）：tk_popup 菜单在 mutter/Xwayland 下不映射（探针 K），
+    改用托管 Toplevel 自绘行——点击聚焦/Escape/FocusOut 关闭全走标准应用路径。
+    Windows 仍走原生 tk_popup（P-014 模态语义），本类只服务 Linux。"""
+
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app = app
+        self.withdraw()
+        self.transient(app.root)
+        self.configure(bg=MENU_BG, bd=1, relief="flat")
+        try:
+            self.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        self._hints_done = False
+        self.bind("<Escape>", lambda e: self.close())
+        self.bind("<FocusOut>", lambda e: self.close())
+
+    def show(self, entries, x, y):
+        """entries：[(label, callable)] 普通项；('__head__', text) 为分组小标题。"""
+        for c in self.winfo_children():
+            c.destroy()
+        for entry in entries:
+            if entry[0] == "__head__":
+                tk.Label(self, text=entry[1], bg=MENU_BG, fg="#999999",
+                         font=(_FONT_FAMILY, 8), anchor="w", padx=12,
+                         pady=(5, 1)).pack(fill="x")
+                continue
+            label, cmd = entry
+            row = tk.Label(self, text=label, bg=MENU_BG, fg=MENU_FG,
+                           font=(_FONT_FAMILY, 10), anchor="w", padx=14, pady=4,
+                           cursor="hand2")
+            row.pack(fill="x")
+            row.bind("<Enter>", lambda e, r=row: r.configure(bg=MENU_ACTIVE_BG, fg=MENU_ACTIVE_FG))
+            row.bind("<Leave>", lambda e, r=row: r.configure(bg=MENU_BG, fg=MENU_FG))
+            row.bind("<Button-1>", lambda e, c=cmd: self.choose(c))
+        app = self.app
+        sw, sh = app.root.winfo_screenwidth(), app.root.winfo_screenheight()
+        self.update_idletasks()
+        if not self._hints_done:
+            # 首次：映射后写 hints（此时 X 窗已物化、目标正确），撤下后重映射——
+            # mutter 在每次映射时重读装饰属性，第二次映射起无标题栏
+            self.wm_geometry(f"+{max(0, min(x, sw - 40))}+{max(0, min(y, sh - 40))}")
+            self.deiconify()
+            self.wait_visibility()
+            _motif_undecorate(self)
+            self.withdraw()
+            self._hints_done = True
+        w = max(1, self.winfo_reqwidth())
+        h = max(1, self.winfo_reqheight())
+        x = max(0, min(x, sw - w))
+        y = max(0, min(y, sh - h))
+        self.wm_geometry(f"+{x}+{y}")
+        self.deiconify()
+        self.wait_visibility()
+        self.focus_set()
+        app._menu_open = True        # P-014 同语义：菜单开着，暂停自动折叠
+
+    def choose(self, cmd):
+        self.close()
+        cmd()
+
+    def close(self):
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.app._menu_open = False
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -1027,7 +1130,7 @@ class App:
                 self.arch_btn = b
 
         self._update_auto_btn()
-        h.bind("<Button-3>", lambda e: self._popup(self.ctx_menu, e.x_root, e.y_root))
+        h.bind("<Button-3>", lambda e: self._title_menu(e))
 
     def _build_body(self):
         body = tk.Frame(self.root, bg="#f2f3f5")
@@ -1118,10 +1221,16 @@ class App:
                     borderwidth=1, relief="flat", activeborderwidth=0)
 
     def _build_menu(self):
-        self.ctx_menu = self._new_menu()
-        self.ctx_menu.add_command(label=tr("menu_toggle"), command=lambda: self.expand() if self.collapsed else self.collapse())
-        self.ctx_menu.add_command(label=tr("menu_settings"), command=self._open_settings)
-        self.ctx_menu.add_command(label=tr("menu_quit"), command=self.quit)
+        if IS_WINDOWS:
+            self.ctx_menu = self._new_menu()
+            self.ctx_menu.add_command(label=tr("menu_toggle"), command=lambda: self.expand() if self.collapsed else self.collapse())
+            self.ctx_menu.add_command(label=tr("menu_settings"), command=self._open_settings)
+            self.ctx_menu.add_command(label=tr("menu_quit"), command=self.quit)
+        else:
+            # Linux：tk_popup 菜单 mutter/Xwayland 不映射（探针 K/P-027）——伪菜单，
+            # 条目每次 show() 时以 tr() 现取，切语言自动跟随
+            self.ctx_menu = None
+            self.pseudo = PseudoMenu(self)
 
     def apply_language(self):
         # P-025：切语言重刷全部静态文案。动态站点（行菜单/空态提示/归档行）本就每次
@@ -1129,9 +1238,10 @@ class App:
         self.root.title(tr("app_title"))
         for key, w in self._retextable:
             w.configure(text=tr(key))
-        self.ctx_menu.entryconfigure(0, label=tr("menu_toggle"))
-        self.ctx_menu.entryconfigure(1, label=tr("menu_settings"))
-        self.ctx_menu.entryconfigure(2, label=tr("menu_quit"))
+        if IS_WINDOWS:
+            self.ctx_menu.entryconfigure(0, label=tr("menu_toggle"))
+            self.ctx_menu.entryconfigure(1, label=tr("menu_settings"))
+            self.ctx_menu.entryconfigure(2, label=tr("menu_quit"))
         self.refresh()
 
     def _open_settings(self):
@@ -1146,6 +1256,15 @@ class App:
             dlg.wait_window()
         finally:
             self._editing = False
+
+    def _title_menu(self, event):
+        if not IS_WINDOWS:
+            self.pseudo.show([(tr("menu_toggle"), lambda: self.expand() if self.collapsed else self.collapse()),
+                              (tr("menu_settings"), self._open_settings),
+                              (tr("menu_quit"), self.quit)],
+                             event.x_root, event.y_root)
+            return
+        self._popup(self.ctx_menu, event.x_root, event.y_root)
 
     def _popup(self, menu, x, y):
         # Windows 上 tk_popup 模态阻塞到菜单收起，期间 after 定时器照常运行；
@@ -1220,6 +1339,16 @@ class App:
         cb.bind("<Button-3>", lambda e, t=task: self._row_menu(e, t))
 
     def _row_menu(self, event, task):
+        if not IS_WINDOWS:
+            # Linux 伪菜单（P-027）：「移动到」子菜单拍平成分组标题+条目
+            items = [(tr("row_edit"), lambda: self._edit(task)),
+                     ("__head__", tr("row_move"))]
+            items += [(tr(f"q{qid}"), lambda q=qid: self._move(task, q))
+                      for qid, _n, _c, _h in QUADS if qid != task["quad"]]
+            items += [(tr("row_archive"), lambda: self._archive(task)),
+                      (tr("row_delete"), lambda: self._delete(task))]
+            self.pseudo.show(items, event.x_root, event.y_root)
+            return
         m = self._new_menu()
         m.add_command(label=tr("row_edit"), command=lambda: self._edit(task))
         sub = self._new_menu(m)
@@ -1378,6 +1507,11 @@ class App:
         lbl.bind("<Button-3>", lambda e, t=task: self._arch_menu(e, t))
 
     def _arch_menu(self, event, task):
+        if not IS_WINDOWS:
+            self.pseudo.show([(tr("arch_restore"), lambda: self._arch_restore(task)),
+                              (tr("arch_delete"), lambda: self._arch_delete(task))],
+                             event.x_root, event.y_root)
+            return
         m = self._new_menu()
         m.add_command(label=tr("arch_restore"), command=lambda: self._arch_restore(task))
         m.add_command(label=tr("arch_delete"), command=lambda: self._arch_delete(task))
@@ -1850,6 +1984,11 @@ def run_smoke():
           and _os_release_id('ID="arch"\n') == "arch"
           and _os_release_id("NAME=Foo\n") is None
           and _os_release_id("") is None)
+    check("xdg autostart content shape",
+          _xdg_autostart_content("/usr/bin/python3", "/opt/q/quad_todo.pyw")
+          == '[Desktop Entry]\nType=Application\nName=QuadTodo\n'
+             'Exec="/usr/bin/python3" "/opt/q/quad_todo.pyw" --collapsed\n'
+             'Terminal=false\nStartupNotify=false\n')
     check("lang from env",
           _lang_from_env("zh_CN.UTF-8") == "zh" and _lang_from_env("zh_TW") == "zh"
           and _lang_from_env("en_US.UTF-8") == "en" and _lang_from_env("C") == "en"
