@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """QuadTodo — 桌面四象限待办小窗
 置顶、无边框、自动折叠贴边（鼠标移上去展开），数据纯本地（脚本同目录 tasks.json）。
 用法：双击运行；`python quad_todo.pyw --smoke` 为自检模式；
@@ -5,6 +6,8 @@
 `--watchdog-check` 为看门狗短命检查模式（计划任务触发：判活→读取证日志→该拉就拉→即退）；
 `--data <path>` 用指定数据文件启动（测试/截图的演示实例：数据、取证日志、互斥三件
 随之隔离，与真实 tasks.json 及其常驻实例互不干扰）。
+Linux：源码直跑 `python3 quad_todo.pyw`（P-026 适配施工中，需系统 python3-tk 包，
+缺失时启动会打印发行版对应安装指引而非裸堆栈）。
 """
 import ctypes
 import hashlib
@@ -14,11 +17,66 @@ import subprocess
 import sys
 import tempfile
 import traceback
-import winreg
 from datetime import datetime
-import tkinter as tk
-import tkinter.font as tkfont
-from tkinter import Menu, messagebox
+
+# ---------------------------------------------------------------- 平台旗标（P-026 M1 骨架）
+# 平台差异一律 sys.platform 分支收口在单文件内（账本铁律，不拆多文件包）；
+# 判据/钳制/文案纯逻辑跨平台共享，现有回归照跑。
+IS_WINDOWS = sys.platform == "win32"
+IS_LINUX = sys.platform.startswith("linux")
+
+if IS_WINDOWS:
+    import winreg        # 仅 Windows 存在此模块；Linux 自启 M3 落 ~/.config/autostart/*.desktop
+
+
+def tk_install_cmd(distro_id):
+    """纯函数：/etc/os-release 的发行版 ID → 系统 Tk 包安装命令；未知/空 → None（走通用提示）。"""
+    did = (distro_id or "").strip().strip('"').lower()
+    if did in ("ubuntu", "debian", "linuxmint", "pop", "neon", "elementary", "zorin"):
+        return "sudo apt install python3-tk"
+    if did in ("fedora", "rhel", "centos", "rocky", "almalinux", "ol"):
+        return "sudo dnf install python3-tkinter"
+    if did in ("arch", "manjaro", "endeavouros"):
+        return "sudo pacman -S tk"
+    if did.startswith("opensuse") or did in ("suse", "sles"):
+        return "sudo zypper install python3-tk"
+    return None
+
+
+def _os_release_id(text):
+    """纯函数：os-release 文本 → 首个 ID= 值（去引号、小写）；解析不出 → None。"""
+    for line in text.splitlines():
+        if line.startswith("ID="):
+            return line[3:].strip().strip('"').lower() or None
+    return None
+
+
+def _tk_missing_message():
+    """tkinter 缺失求助文案（P-026 M1 四小件：Linux 发行版普遍把 tkinter 拆为独立
+    系统包，缺包给发行版对应安装命令，不甩裸堆栈；Windows 官方 Python 自带，永不触发）。"""
+    distro = None
+    try:
+        with open("/etc/os-release", encoding="utf-8") as f:
+            distro = _os_release_id(f.read())
+    except OSError:
+        pass
+    cmd = tk_install_cmd(distro)
+    hint = cmd or ("sudo apt install python3-tk (Debian/Ubuntu) | "
+                   "sudo dnf install python3-tkinter (Fedora) | sudo pacman -S tk (Arch)")
+    return ("QuadTodo requires the system Tk package (tkinter not found).\n"
+            f"  Fix / 修复: {hint}\n")
+
+
+# tkinter 前置诊断：必须在 import tkinter 之前拦住
+try:
+    import tkinter as tk
+    import tkinter.font as tkfont
+    from tkinter import Menu, messagebox
+except ImportError:
+    if IS_WINDOWS:
+        raise                 # Windows 侧 tkinter 损坏属打包问题（P-007），不吞、不误导
+    sys.stderr.write(_tk_missing_message())
+    raise SystemExit(1)
 
 APP_VERSION = "0.9"
 
@@ -27,7 +85,13 @@ DATA_FILE = os.path.join(APP_DIR, "tasks.json")
 
 RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"  # 开机自启落点（HKCU，免管理员）
 AUTOSTART_NAME = "QuadTodo"                                      # Run 键值名（任务管理器「启动应用」页显示这个名字）
-CRASH_LOG = os.path.join(tempfile.gettempdir(), "qt_exit.log")   # 取证日志（deepl-quick U-006 同机制）
+if IS_WINDOWS:
+    CRASH_LOG = os.path.join(tempfile.gettempdir(), "qt_exit.log")   # 取证日志（deepl-quick U-006 同机制）
+else:
+    # P-026 铁律：Linux 取证日志绝不落 /tmp（重启即清，尸检证据全毁；Windows %TEMP%
+    # 可过重启，此差异易踩）——骨架期先落 $XDG_STATE_HOME/quad-todo/，M4 正式双轨
+    _state_home = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    CRASH_LOG = os.path.join(_state_home, "quad-todo", "qt_exit.log")
 SINGLE_INSTANCE_MUTEX = "quad_todo_singleton"                    # 防双开互斥名（看门狗判活也用它）
 WATCHDOG_TASK_NAME = r"\quad-todo\watchdog"                      # 计划任务路径（任务计划程序可见，透明）
 WATCHDOG_INTERVAL_MIN = 30                                       # 周期兜底检查间隔（分钟）
@@ -129,8 +193,21 @@ def detect_lang_code(langid):
     return "zh" if (int(langid) & 0x3FF) == 0x04 else "en"
 
 
+def _lang_from_env(value):
+    """纯函数：Linux locale 串（LC_ALL/LC_MESSAGES/LANG）→ 界面语言。zh* → zh；
+    其余（en/C/POSIX/空/缺失）→ en——与 Windows 侧「非中文族一律 en」同判法（P-026 M1）。"""
+    return "zh" if value and value.lower().startswith("zh") else "en"
+
+
 def system_lang():
-    """读系统界面语言（GetUserDefaultUILanguage）；查询失败回落 zh（存量中文用户现状不变）。"""
+    """读系统界面语言。Windows：GetUserDefaultUILanguage，查询失败回落 zh（存量中文
+    用户现状不变）。Linux：环境变量逐级探测，全缺回落 en（海外默认英文，P-026 M1）。"""
+    if not IS_WINDOWS:
+        for key in ("LC_ALL", "LC_MESSAGES", "LANG"):
+            value = os.environ.get(key)
+            if value:
+                return _lang_from_env(value)
+        return "en"
     try:
         return detect_lang_code(ctypes.windll.kernel32.GetUserDefaultUILanguage())
     except Exception:
@@ -139,18 +216,41 @@ def system_lang():
 W, H = 680, 440
 PILL_H = 64           # 药丸高：两行数字（红区=0 时单行仍垂直居中）；宽按"99+"实测自适应（self.pill_w）
 PILL_HOT_FG = "#e74c3c"  # 红区数字：提亮版红区色（#c0392b 在深底 #2f3640 上对比不足）
-FONT = "Microsoft YaHei UI"
+FONT = "Microsoft YaHei UI"   # Windows 基准字体（恒定，零变化）
+# Linux 字体回退链（P-026 M1 四小件）：显式锁 SC 防日文异体字混入（fontconfig 默认序
+# 常命中 Noto Sans CJK JP）；全 miss 回落 FONT 交 Tk fontconfig 兜底替换
+FONT_FALLBACK_LINUX = ("Noto Sans CJK SC", "WenQuanYi Zen Hei", "Noto Sans")
+_FONT_FAMILY = FONT           # 实际生效字族：App 初始化时 pick_font_family 解析（Windows 恒=FONT）
+
+
+def _first_present(available, candidates, fallback):
+    """纯函数：按 candidates 顺序扫 available（集合），命中即返回；全 miss → fallback。"""
+    for name in candidates:
+        if name in available:
+            return name
+    return fallback
+
+
+def pick_font_family(root):
+    """启动字族选择。Windows 原样返回 FONT（零变化，不触 Tk）；Linux 用 families()
+    实测可用集走回退链。"""
+    if IS_WINDOWS:
+        return FONT
+    try:
+        available = set(tkfont.families(root))
+    except Exception:
+        return FONT
+    return _first_present(available, FONT_FALLBACK_LINUX, FONT)
+
+
 MENU_BG, MENU_FG = "#ffffff", "#333333"                # 右键菜单白底深字
 MENU_ACTIVE_BG, MENU_ACTIVE_FG = "#2f3640", "#ffffff"  # 悬停反色（同标题栏）
 
 # topmost 自愈（P-020）：Tk 的 -topmost 读取返回内部缓存，外部 SetWindowPos 降级后
 # 仍报 True（探针实测），检测必须读真实样式位；治愈用 attributes(True) 即可（实测
 # 缓存态下也真发 SetWindowPos，不带激活、不动几何）。ctypes 为标准库，零依赖铁律无涉。
-_u32 = ctypes.WinDLL("user32")
-_u32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-_u32.GetAncestor.restype = ctypes.c_void_p          # HWND 不可按 c_int 收发，负值 HWND_* 会被零扩展（P-020 教训）
-_u32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
-_u32.GetWindowLongW.restype = ctypes.c_long
+# P-026 M1 骨架：user32 仅 Windows 加载（Linux 侧 _u32=None，调用点全有 IS_WINDOWS 守卫；
+# M5 落 Linux 检测路径——xprop 外读真值 / dock 型由 WM 保证置顶）。
 GA_ROOT = 2
 GWL_EXSTYLE = -20
 WS_EX_TOPMOST = 0x8
@@ -160,8 +260,15 @@ class _POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
 
-_u32.WindowFromPoint.argtypes = (_POINT,)   # 带序盲区检测用（P-021）；同族纪律：显式 argtypes/restype
-_u32.WindowFromPoint.restype = ctypes.c_void_p
+_u32 = None
+if IS_WINDOWS:
+    _u32 = ctypes.WinDLL("user32")
+    _u32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    _u32.GetAncestor.restype = ctypes.c_void_p   # HWND 不可按 c_int 收发，负值 HWND_* 会被零扩展（P-020 教训）
+    _u32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    _u32.GetWindowLongW.restype = ctypes.c_long
+    _u32.WindowFromPoint.argtypes = (_POINT,)    # 带序盲区检测用（P-021）；同族纪律：显式 argtypes/restype
+    _u32.WindowFromPoint.restype = ctypes.c_void_p
 
 
 def _crashlog(msg):
@@ -170,6 +277,10 @@ def _crashlog(msg):
     看门狗复活判据也读它（exit: clean = 用户主动退出，不拉活）。"""
     try:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if not IS_WINDOWS:                       # XDG 目录可能不存在；Windows %TEMP% 恒在，路径零扰动
+            _dir = os.path.dirname(CRASH_LOG)
+            if _dir and not os.path.isdir(_dir):
+                os.makedirs(_dir, exist_ok=True)
         with open(CRASH_LOG, "a", encoding="utf-8") as f:
             f.write(f"[{ts} pid={os.getpid()}] v{APP_VERSION} {msg}\n")
     except OSError:
@@ -184,6 +295,16 @@ def _clamp_xy(x, y, w, h, sw, sh):
     x = max(0, min(int(x), int(sw) - int(w)))
     y = max(0, min(int(y), int(sh) - int(h)))
     return x, y
+
+
+def _wheel_steps(delta=0, num=0):
+    """滚轮事件 → yview_scroll 步数（纯函数）。Windows <MouseWheel> 按 event.delta
+    （-delta//120 原语义逐字节保真：±240 大步长/非整除全保真）；Linux X11 无
+    <MouseWheel>：滚轮上=<Button-4> → -1、下=<Button-5> → +1（P-026 M1 四小件）。
+    Windows 事件 num 为 "??"，不落 (4,5) 分支；调用方每步乘 3（原 *3 保留）。"""
+    if num in (4, 5):
+        return -1 if num == 4 else 1
+    return -delta // 120
 
 
 def load_data():
@@ -254,7 +375,10 @@ def _lost_topmost_band(hwnd, x, y, w, h):
 
 def acquire_single_instance(name=SINGLE_INSTANCE_MUTEX):
     """防双开：自启药丸常驻时再手动双击会叠出两枚。成功分支的互斥句柄刻意随进程
-    存活不关闭；互斥创建失败宁可放行也不拦启动（fail-open）。"""
+    存活不关闭；互斥创建失败宁可放行也不拦启动（fail-open）。
+    Linux 骨架期无锁放行——M4 落 fcntl.flock（$XDG_RUNTIME_DIR 锁文件，不 unlink）。"""
+    if not IS_WINDOWS:
+        return True
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     handle = k32.CreateMutexW(None, False, name)
     if not handle:
@@ -267,7 +391,10 @@ def acquire_single_instance(name=SINGLE_INSTANCE_MUTEX):
 
 def _instance_alive(name=SINGLE_INSTANCE_MUTEX):
     """试创互斥判活（看门狗用）：ERROR_ALREADY_EXISTS=183 → 有活实例。成功=无实例
-    （句柄立即关闭，让位给随后复活的实例）。fail-closed：句柄拿不到当「活着」，绝不误拉。"""
+    （句柄立即关闭，让位给随后复活的实例）。fail-closed：句柄拿不到当「活着」，绝不误拉。
+    Linux 骨架期恒报「无实例」——M4 与 flock 同批落地（看门狗 Linux 侧=systemd timer）。"""
+    if not IS_WINDOWS:
+        return False
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     handle = k32.CreateMutexW(None, False, name)
     if not handle:
@@ -291,6 +418,8 @@ def _autostart_cmd():
 
 
 def autostart_enabled(key_path=RUN_KEY_PATH):
+    if not IS_WINDOWS:
+        return False             # M3：Linux 落 ~/.config/autostart/quad-todo.desktop（唯一事实源=文件存在且 Hidden!=true）
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ) as k:
             winreg.QueryValueEx(k, AUTOSTART_NAME)
@@ -301,12 +430,16 @@ def autostart_enabled(key_path=RUN_KEY_PATH):
 
 def autostart_enable(key_path=RUN_KEY_PATH):
     """upsert：键不存在则建；文件移动后重新保存一次设置即自愈。"""
+    if not IS_WINDOWS:
+        return                   # M3：Linux 落 XDG autostart .desktop
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path) as k:
         winreg.SetValueEx(k, AUTOSTART_NAME, 0, winreg.REG_SZ, _autostart_cmd())
 
 
 def autostart_disable(key_path=RUN_KEY_PATH):
     """幂等：键或值不存在时静默成功。"""
+    if not IS_WINDOWS:
+        return                   # M3：Linux 同上
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as k:
             winreg.DeleteValue(k, AUTOSTART_NAME)
@@ -407,6 +540,8 @@ def _schtasks(args):
 
 
 def watchdog_task_registered(task_name=WATCHDOG_TASK_NAME):
+    if not IS_WINDOWS:
+        return False             # M4：Linux=systemd user timer（拍板 timer 先行，service 秒级记二期）
     try:
         _schtasks(["/query", "/tn", task_name])
         return True
@@ -417,6 +552,8 @@ def watchdog_task_registered(task_name=WATCHDOG_TASK_NAME):
 def watchdog_task_enable(task_name=WATCHDOG_TASK_NAME, arm_triggers=True):
     """upsert：XML 落临时文件（UTF-16，schtasks 要求）→ /f 覆盖注册（幂等）。
     动作指向当前 pythonw+脚本，仓库移动后重存一次设置即自愈。"""
+    if not IS_WINDOWS:
+        return                   # M4：同上
     xml = _watchdog_task_xml(arm_triggers=arm_triggers)
     fd, tmp = tempfile.mkstemp(suffix=".xml")
     try:
@@ -432,6 +569,8 @@ def watchdog_task_enable(task_name=WATCHDOG_TASK_NAME, arm_triggers=True):
 
 def watchdog_task_disable(task_name=WATCHDOG_TASK_NAME):
     """幂等：任务不存在时静默成功（空目录 \\quad-todo 残留无害）。"""
+    if not IS_WINDOWS:
+        return                   # M4：同上
     try:
         _schtasks(["/delete", "/f", "/tn", task_name])
     except RuntimeError:
@@ -467,6 +606,8 @@ def _watchdog_revive():
     """拉活。CREATE_BREAKAWAY_FROM_JOB 优先：计划任务给实例配作业对象，分离后复活体
     不随任务收尾连坐（deepl-quick 实测复活体存活 2m50s > PT2M 执行限）；作业拒绝
     分离时退普通 Popen。pythonw 无窗口，两秒后父进程即退。"""
+    if not IS_WINDOWS:
+        return                   # M4：Linux 拉活由 systemd timer 承担
     exe, script = _watchdog_paths()
     cmd = [exe, script, "--collapsed", "--revived"]
     try:
@@ -478,6 +619,8 @@ def _watchdog_revive():
 def run_watchdog_check():
     """看门狗短命模式：由计划任务触发，判活 → 读取证日志末行 → 该拉就拉 → 即退。
     注意本进程不写普通 startup 行（会污染末行判据），只写 wd-check 审计行。"""
+    if not IS_WINDOWS:
+        return 0                 # M4：Linux 侧由 systemd timer 触发前恒死分支
     if _instance_alive():
         return 0
     tail = _log_tail_app_line()
@@ -524,17 +667,17 @@ class EditDialog(tk.Toplevel):
         body.pack(fill="both", expand=True, padx=16, pady=(14, 12))
         tk.Label(body, text=label, bg="#f2f3f5", fg="#333333",
                  font=(FONT, 10)).pack(anchor="w")
-        self.ent = tk.Entry(body, font=(FONT, 11), bg="white", relief="flat",
+        self.ent = tk.Entry(body, font=(_FONT_FAMILY, 11), bg="white", relief="flat",
                             highlightthickness=1, highlightbackground="#d0d4d8",
                             highlightcolor="#2f3640", insertbackground="#333333")
         self.ent.pack(fill="x", pady=(4, 14), ipady=3)
         btns = tk.Frame(self, bg="#f2f3f5")
         btns.pack(fill="x", padx=16, pady=(0, 14))
         ok = tk.Label(btns, text=tr("save"), bg="#2f3640", fg="white",
-                      font=(FONT, 10), padx=18, pady=3, cursor="hand2")
+                      font=(_FONT_FAMILY, 10), padx=18, pady=3, cursor="hand2")
         ok.pack(side="right")
         no = tk.Label(btns, text=tr("cancel"), bg="#e4e6e9", fg="#333333",
-                      font=(FONT, 10), padx=18, pady=3, cursor="hand2")
+                      font=(_FONT_FAMILY, 10), padx=18, pady=3, cursor="hand2")
         no.pack(side="right", padx=(0, 8))
 
         self.ent.insert(0, initial)
@@ -597,7 +740,7 @@ class SettingsDialog(tk.Toplevel):
         self.var_as = tk.BooleanVar(value=autostart_enabled())
         self.chk_as = tk.Checkbutton(body, text=tr("set_autostart"),
                                      variable=self.var_as, bg="#f2f3f5", fg="#333333",
-                                     activebackground="#f2f3f5", font=(FONT, 10),
+                                     activebackground="#f2f3f5", font=(_FONT_FAMILY, 10),
                                      anchor="w", highlightthickness=0,
                                      command=self._apply_autostart)
         self.chk_as.pack(fill="x")
@@ -605,7 +748,7 @@ class SettingsDialog(tk.Toplevel):
         self.var_wd = tk.BooleanVar(value=app.watchdog_enabled)
         self.chk_wd = tk.Checkbutton(body, text=tr("set_watchdog"),
                                      variable=self.var_wd, bg="#f2f3f5", fg="#333333",
-                                     activebackground="#f2f3f5", font=(FONT, 10),
+                                     activebackground="#f2f3f5", font=(_FONT_FAMILY, 10),
                                      anchor="w", highlightthickness=0,
                                      command=self._apply_watchdog)
         self.chk_wd.pack(fill="x", pady=(6, 0))
@@ -615,7 +758,7 @@ class SettingsDialog(tk.Toplevel):
         self.var_lang = tk.BooleanVar(value=(_LANG == "en"))
         self.chk_lang = tk.Checkbutton(body, text=tr("set_lang"),
                                        variable=self.var_lang, bg="#f2f3f5", fg="#333333",
-                                       activebackground="#f2f3f5", font=(FONT, 10),
+                                       activebackground="#f2f3f5", font=(_FONT_FAMILY, 10),
                                        anchor="w", highlightthickness=0,
                                        command=self._apply_lang)
         self.chk_lang.pack(fill="x", pady=(6, 0))
@@ -625,17 +768,17 @@ class SettingsDialog(tk.Toplevel):
         except Exception:
             self._wd_ok = None
         self.lbl_state = tk.Label(body, text=self._wd_state_text(),
-                                  bg="#f2f3f5", fg="#999999", font=(FONT, 8), wraplength=300,
+                                  bg="#f2f3f5", fg="#999999", font=(_FONT_FAMILY, 8), wraplength=300,
                                   justify="left", anchor="w")
         self.lbl_state.pack(fill="x", pady=(2, 0))
 
         self.lbl_hint = tk.Label(body, text="", bg="#f2f3f5", fg="#c0392b",
-                                 font=(FONT, 8), wraplength=300,
+                                 font=(_FONT_FAMILY, 8), wraplength=300,
                                  justify="left", anchor="w")
         self.lbl_hint.pack(fill="x", pady=(2, 0))
 
         self.lbl_close = tk.Label(self, text=tr("close"), bg="#e4e6e9", fg="#333333",
-                                  font=(FONT, 10), padx=18, pady=3, cursor="hand2")
+                                  font=(_FONT_FAMILY, 10), padx=18, pady=3, cursor="hand2")
         self.lbl_close.pack(side="bottom", anchor="e", padx=16, pady=(0, 12))
         self.lbl_close.bind("<Button-1>", lambda e: self.destroy())
         self.bind("<Escape>", lambda e: self.destroy())
@@ -731,10 +874,12 @@ class App:
         self._tips = []                # 全部 tooltip Toplevel：映射中暂停自愈，防重申把 tooltip 盖住
         self.auto = tk.BooleanVar(value=self.data.get("window", {}).get("auto", True))
 
-        self.f_title = tkfont.Font(family=FONT, size=10, weight="bold")
-        self.f_task = tkfont.Font(family=FONT, size=10)
-        self.f_done = tkfont.Font(family=FONT, size=10, overstrike=1)
-        self.f_small = tkfont.Font(family=FONT, size=9)
+        global _FONT_FAMILY
+        _FONT_FAMILY = pick_font_family(root)   # P-026 M1：Windows 恒 FONT（零变化）；Linux 走 families() 回退链
+        self.f_title = tkfont.Font(family=_FONT_FAMILY, size=10, weight="bold")
+        self.f_task = tkfont.Font(family=_FONT_FAMILY, size=10)
+        self.f_done = tkfont.Font(family=_FONT_FAMILY, size=10, overstrike=1)
+        self.f_small = tkfont.Font(family=_FONT_FAMILY, size=9)
 
         root.title(tr("app_title"))
         root.overrideredirect(True)
@@ -752,6 +897,10 @@ class App:
         self.refresh()
 
         root.bind_all("<MouseWheel>", self._wheel)
+        if not IS_WINDOWS:
+            # X11 无 <MouseWheel>：滚轮上=<Button-4> 下=<Button-5>（P-026 M1 四小件）
+            root.bind_all("<Button-4>", self._wheel)
+            root.bind_all("<Button-5>", self._wheel)
         root.bind_all("<ButtonPress-1>", self._press_mark, add="+")
         root.bind_all("<ButtonRelease-1>", self._press_clear, add="+")
         root.protocol("WM_DELETE_WINDOW", self.quit)
@@ -767,6 +916,8 @@ class App:
         """自愈一致性：开关开但计划任务不在（用户在任务计划程序手删/换机搬运）→
         静默补注册。只在勾过看门狗时才查（默认关=零子进程开销）；失败仅落取证日志，
         绝不影响主窗。"""
+        if not IS_WINDOWS:
+            return               # M4：Linux 侧 systemd timer 自愈同批落地
         if not self.watchdog_enabled:
             return
         try:
@@ -885,7 +1036,7 @@ class App:
 
     def _new_menu(self, parent=None):
         # 扁平右键菜单：白底深字、悬停深底白字反色、去 3D 边框（P-016）
-        return Menu(parent or self.root, tearoff=0, font=(FONT, 10),
+        return Menu(parent or self.root, tearoff=0, font=(_FONT_FAMILY, 10),
                     bg=MENU_BG, fg=MENU_FG,
                     activebackground=MENU_ACTIVE_BG,
                     activeforeground=MENU_ACTIVE_FG,
@@ -929,6 +1080,10 @@ class App:
         try:
             menu.tk_popup(x, y)
         finally:
+            if not IS_WINDOWS:
+                # X11：tk_popup 返回后 grab 仍在，须显式释放，否则点击菜单外不消失/
+                # 主窗卡抓取（P-026 M1 四小件）；Windows 侧 Tk 已自清，零变化不调。
+                menu.grab_release()
             self._menu_open = False
 
     def _tip(self, widget, text):
@@ -1305,6 +1460,8 @@ class App:
         # 看不见）→窗中心自命中检测兜底，重申前落一条取证日志（每事件闩，健康拍复位防洪）；
         # ③健康→不动。治愈走 attributes(True)——缓存态下也会真发 SetWindowPos，不带
         # 激活、不动几何；带内被置顶邻居盖住不在此列（刻意容忍，勿在此抢带顶）。
+        if not IS_WINDOWS:
+            return               # P-026 M5：Linux 检测路径（xprop 外读真值 / dock 型 WM 保证置顶）
         if self._top_hwnd is None:
             hwnd = _u32.GetAncestor(self.root.winfo_id(), GA_ROOT)
             if not hwnd:
@@ -1418,7 +1575,8 @@ class App:
             parent = w.winfo_parent()
             w = self.root.nametowidget(parent) if parent else None
         if target is not None:
-            target.yview_scroll(-e.delta // 120 * 3, "units")
+            target.yview_scroll(_wheel_steps(getattr(e, "delta", 0),
+                                             getattr(e, "num", 0)) * 3, "units")
 
     def quit(self):
         self.save()
@@ -1570,6 +1728,66 @@ def run_smoke():
     check("demo mutex stable+distinct", demo_mutex_name(DATA_FILE) == demo_mutex_name(DATA_FILE)
           and demo_mutex_name(DATA_FILE) != demo_mutex_name(DATA_FILE + ".demo")
           and demo_mutex_name(DATA_FILE).startswith("quad_todo_demo_"))
+
+    # 14 P-026 M1 平台骨架与四小件（Windows 上验证骨架零变化 + 纯逻辑；Linux 分支断言随平台自切换）
+    check("platform flags xor", IS_WINDOWS != IS_LINUX)
+    check("winreg import guarded", ("winreg" in sys.modules) == IS_WINDOWS)
+    check("wheel steps win semantics",
+          _wheel_steps(120, "??") == -1 and _wheel_steps(-120, "??") == 1
+          and _wheel_steps(-240, "??") == 2 and _wheel_steps(240, "??") == -2
+          and _wheel_steps(0, "??") == 0)                    # -delta//120 原语义保真（含非整除/大步长）
+    check("wheel steps x11 buttons", _wheel_steps(0, 4) == -1 and _wheel_steps(0, 5) == 1
+          and _wheel_steps(120, 5) == 1)                     # X11 分支优先于 delta
+    check("font fallback chain",
+          _first_present(set(), FONT_FALLBACK_LINUX, FONT) == FONT
+          and _first_present({"WenQuanYi Zen Hei"}, FONT_FALLBACK_LINUX, FONT) == "WenQuanYi Zen Hei"
+          and _first_present({"Noto Sans CJK SC", "WenQuanYi Zen Hei"},
+                             FONT_FALLBACK_LINUX, FONT) == "Noto Sans CJK SC")
+    check("tk install cmd by distro",
+          tk_install_cmd("ubuntu") == "sudo apt install python3-tk"
+          and tk_install_cmd("linuxmint") == "sudo apt install python3-tk"
+          and tk_install_cmd("fedora") == "sudo dnf install python3-tkinter"
+          and tk_install_cmd("rocky") == "sudo dnf install python3-tkinter"
+          and tk_install_cmd("arch") == "sudo pacman -S tk"
+          and tk_install_cmd("opensuse-leap") == "sudo zypper install python3-tk"
+          and tk_install_cmd("gentoo") is None
+          and tk_install_cmd("") is None and tk_install_cmd(None) is None
+          and tk_install_cmd("Ubuntu") == "sudo apt install python3-tk")   # 大小写不敏感
+    check("os-release id parse",
+          _os_release_id('NAME="Ubuntu"\nID=ubuntu\nID_LIKE=debian\n') == "ubuntu"
+          and _os_release_id('ID="arch"\n') == "arch"
+          and _os_release_id("NAME=Foo\n") is None
+          and _os_release_id("") is None)
+    check("lang from env",
+          _lang_from_env("zh_CN.UTF-8") == "zh" and _lang_from_env("zh_TW") == "zh"
+          and _lang_from_env("en_US.UTF-8") == "en" and _lang_from_env("C") == "en"
+          and _lang_from_env("C.UTF-8") == "en" and _lang_from_env("") == "en"
+          and _lang_from_env(None) == "en")
+    check("system_lang sane", system_lang() in ("zh", "en"))
+    check("crashlog platform seam",
+          (os.path.join(tempfile.gettempdir(), "") in CRASH_LOG) if IS_WINDOWS
+          else ("quad-todo" in CRASH_LOG and "/tmp" not in CRASH_LOG))
+    check("tk missing message has hint", "python3-tk" in _tk_missing_message())
+
+    class _StubSelf:
+        _menu_open = True
+
+    class _FakeMenu:
+        def __init__(self):
+            self.calls = []
+
+        def tk_popup(self, x, y):
+            self.calls.append("popup")
+
+        def grab_release(self):
+            self.calls.append("release")
+
+    stub = _StubSelf()
+    fake = _FakeMenu()
+    App._popup(stub, fake, 10, 20)
+    check("popup grab release seam",
+          fake.calls == ["popup"] + ([] if IS_WINDOWS else ["release"])
+          and stub._menu_open is False)
 
     # 10 UI 冒烟：临时数据构造 App，验证真实 tasks.json 未触碰；
     # 顺带单测 P-024 收敛哨（吞枪→重发 / 到位→撤哨 / expand→撤哨）
