@@ -246,13 +246,21 @@ def pick_font_family(root):
 def _motif_undecorate(win):
     """向 WM 写 _MOTIF_WM_HINTS(flags=2, decorations=0) 去窗口装饰（P-027 方案 A 主窗）。
     ctypes 直调 libX11（标准库纪律不破；format=32 数据必须 4 字节对齐→c_uint32 数组，
-    P-020 ctypes 纪律同族）。失败静默＝带标题栏退化，无害（P-027 教训：不留静默降级
-    的记录，此处置于 M5 补结构化降级日志）。"""
+    P-020 ctypes 纪律同族）。三条硬教训入码：①调用前窗必须已物化（winfo_id 在映射前
+    是占位 id，调用方先 update()）；②属性必须写 WM 托管 wrapper——沿 parent 链
+    XQueryTree 爬到根的直接子窗（探针 F「找对 id」教训的 ctypes 版）；③X 异步错误
+    Python except 接不住且默认 handler 杀进程——给 ctypes 自己的 X 连接装吞错 handler
+    （Xlib 错误处理器按连接隔离，不影响 Tk 连接），最坏退化＝带标题栏，无害。"""
     try:
         x11 = ctypes.CDLL("libX11.so.6")
         x11.XOpenDisplay.restype = ctypes.c_void_p
         x11.XInternAtom.restype = ctypes.c_ulong
         x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x11.XQueryTree.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                                   ctypes.POINTER(ctypes.c_ulong),
+                                   ctypes.POINTER(ctypes.c_ulong),
+                                   ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+                                   ctypes.POINTER(ctypes.c_uint)]
         x11.XChangeProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
                                         ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
                                         ctypes.POINTER(ctypes.c_uint32), ctypes.c_int]
@@ -261,10 +269,28 @@ def _motif_undecorate(win):
         dpy = x11.XOpenDisplay(None)
         if not dpy:
             return
+        # 吞错 handler：本函数的一切 X 错误只退化不致命（错误处理器按连接隔离）
+        _ErrCb = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        _swallow = _ErrCb(lambda _d, _e: 1)
+        x11.XSetErrorHandler(_swallow)
         try:
+            # 沿 parent 链上爬：parent==root 的那一层就是 WM 托管 wrapper
+            cur = int(win.winfo_id())
+            for _ in range(5):
+                rt, pa = ctypes.c_ulong(), ctypes.c_ulong()
+                kids = ctypes.POINTER(ctypes.c_ulong)()
+                nk = ctypes.c_uint()
+                if not x11.XQueryTree(dpy, cur, ctypes.byref(rt), ctypes.byref(pa),
+                                      ctypes.byref(kids), ctypes.byref(nk)):
+                    return
+                if kids:
+                    x11.XFree(kids)
+                if pa.value == rt.value:
+                    break
+                cur = pa.value
             motif = x11.XInternAtom(dpy, b"_MOTIF_WM_HINTS", False)
             data = (ctypes.c_uint32 * 5)(2, 0, 0, 0, 0)   # flags=2 装饰位, decorations=0
-            x11.XChangeProperty(dpy, win.winfo_id(), motif, motif, 32, 0, data, 5)
+            x11.XChangeProperty(dpy, cur, motif, motif, 32, 0, data, 5)
             x11.XFlush(dpy)
         finally:
             x11.XCloseDisplay(dpy)
@@ -948,6 +974,9 @@ class App:
         root.protocol("WM_DELETE_WINDOW", self.quit)
         root.after(250, self._poll)
         self._watchdog_selfheal()
+        if not IS_WINDOWS:
+            root.update()               # 物化真实 X 窗（winfo_id 映射前是占位 id，P-027）
+            _motif_undecorate(root)     # 方案 A 主窗去装饰（mutter 读 _MOTIF_WM_HINTS）
         if "--smoke" in sys.argv:
             root.after(500, root.destroy)
 
