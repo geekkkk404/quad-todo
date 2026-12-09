@@ -946,54 +946,81 @@ class PseudoMenu(tk.Toplevel):
         except tk.TclError:
             pass
         self._hints_done = False
+        self._closing = False
+        self._opening = False
         self.bind("<Escape>", lambda e: self.close())
-        self.bind("<FocusOut>", lambda e: self.close())
+        self.bind("<FocusOut>", lambda e: self._focus_out())
+
+    def _focus_out(self):
+        # show() 的舞蹈（withdraw 写 hints）会瞬时失焦——演出期间不关，否则菜单自我
+        # 销毁、show 后续步骤踩上已销毁窗口→TclError 逃逸主循环（M3 验收事故实锤：
+        # exit log 抓到 wait_visibility "deleted before visibility"）
+        if self._closing or self._opening:
+            return
+        self.close()
 
     def show(self, entries, x, y):
         """entries：[(label, callable)] 普通项；('__head__', text) 为分组小标题。"""
-        for c in self.winfo_children():
-            c.destroy()
-        for entry in entries:
-            if entry[0] == "__head__":
-                tk.Label(self, text=entry[1], bg=MENU_BG, fg="#999999",
-                         font=(_FONT_FAMILY, 8), anchor="w", padx=12,
-                         pady=(5, 1)).pack(fill="x")
-                continue
-            label, cmd = entry
-            row = tk.Label(self, text=label, bg=MENU_BG, fg=MENU_FG,
-                           font=(_FONT_FAMILY, 10), anchor="w", padx=14, pady=4,
-                           cursor="hand2")
-            row.pack(fill="x")
-            row.bind("<Enter>", lambda e, r=row: r.configure(bg=MENU_ACTIVE_BG, fg=MENU_ACTIVE_FG))
-            row.bind("<Leave>", lambda e, r=row: r.configure(bg=MENU_BG, fg=MENU_FG))
-            row.bind("<Button-1>", lambda e, c=cmd: self.choose(c))
-        app = self.app
-        sw, sh = app.root.winfo_screenwidth(), app.root.winfo_screenheight()
-        self.update_idletasks()
-        if not self._hints_done:
-            # 首次：映射后写 hints（此时 X 窗已物化、目标正确），撤下后重映射——
-            # mutter 在每次映射时重读装饰属性，第二次映射起无标题栏
-            self.wm_geometry(f"+{max(0, min(x, sw - 40))}+{max(0, min(y, sh - 40))}")
+        if self._closing:
+            return
+        self._opening = True
+        try:
+            for c in self.winfo_children():
+                c.destroy()
+            for entry in entries:
+                if entry[0] == "__head__":
+                    tk.Label(self, text=entry[1], bg=MENU_BG, fg="#999999",
+                             font=(_FONT_FAMILY, 8), anchor="w", padx=12,
+                             pady=(5, 1)).pack(fill="x")
+                    continue
+                label, cmd = entry
+                row = tk.Label(self, text=label, bg=MENU_BG, fg=MENU_FG,
+                               font=(_FONT_FAMILY, 10), anchor="w", padx=14, pady=4,
+                               cursor="hand2")
+                row.pack(fill="x")
+                row.bind("<Enter>", lambda e, r=row: r.configure(bg=MENU_ACTIVE_BG, fg=MENU_ACTIVE_FG))
+                row.bind("<Leave>", lambda e, r=row: r.configure(bg=MENU_BG, fg=MENU_FG))
+                row.bind("<Button-1>", lambda e, c=cmd: self.choose(c))
+            app = self.app
+            sw, sh = app.root.winfo_screenwidth(), app.root.winfo_screenheight()
+            self.update_idletasks()
+            if not self._hints_done:
+                # 首次：映射后写 hints（此时 X 窗已物化、目标正确），撤下后重映射——
+                # mutter 在每次映射时重读装饰属性，第二次映射起无标题栏
+                self.wm_geometry(f"+{max(0, min(x, sw - 40))}+{max(0, min(y, sh - 40))}")
+                self.deiconify()
+                self.wait_visibility()
+                _motif_undecorate(self)
+                self.withdraw()
+                self._hints_done = True
+            w = max(1, self.winfo_reqwidth())
+            h = max(1, self.winfo_reqheight())
+            x = max(0, min(x, sw - w))
+            y = max(0, min(y, sh - h))
+            self.wm_geometry(f"+{x}+{y}")
             self.deiconify()
             self.wait_visibility()
-            _motif_undecorate(self)
-            self.withdraw()
-            self._hints_done = True
-        w = max(1, self.winfo_reqwidth())
-        h = max(1, self.winfo_reqheight())
-        x = max(0, min(x, sw - w))
-        y = max(0, min(y, sh - h))
-        self.wm_geometry(f"+{x}+{y}")
-        self.deiconify()
-        self.wait_visibility()
-        self.focus_set()
-        app._menu_open = True        # P-014 同语义：菜单开着，暂停自动折叠
+            self.focus_set()
+            app._menu_open = True    # P-014 同语义：菜单开着，暂停自动折叠
+        except tk.TclError:
+            # 竞态兜底：菜单被先行销毁/撤下时静默收场，绝不让 TclError 逃出回调
+            self._closing = True
+            self.app._menu_open = False
+            try:
+                self.destroy()
+            except tk.TclError:
+                pass
+        finally:
+            self._opening = False
 
     def choose(self, cmd):
         self.close()
         cmd()
 
     def close(self):
+        if self._closing:
+            return
+        self._closing = True
         try:
             self.grab_release()
         except tk.TclError:
