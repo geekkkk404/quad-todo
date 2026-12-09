@@ -1085,14 +1085,18 @@ class App:
         # Windows 上 tk_popup 模态阻塞到菜单收起，期间 after 定时器照常运行；
         # 不暂停的话 _poll 把"指针悬在菜单上"判为已离开，右键约 750ms 后
         # 主窗缩成药丸、菜单孤零零留下（P-014）。阻塞覆盖菜单全生命周期（含级联）。
+        if not IS_WINDOWS:
+            # P-027（2026-12-09 真机事故）：mutter/Xwayland 下 tk_popup 菜单窗口不映射
+            # （探针 K 进程内直发亦不可见，全程仅 1 可见窗），不可见抓取＝全局输入风险；
+            # 且 X11 tk_popup 非阻塞，P-014 的模态假设失效、_menu_open 瞬时复位护不住轮询。
+            # 菜单整体禁用至 M3 落替代机制（托管 Toplevel 伪菜单）；编辑走双击、
+            # 折叠/退出走标题栏按钮，设置入口随 M3 菜单一并恢复。
+            _crashlog("menu suppressed on linux (P-027)")
+            return
         self._menu_open = True
         try:
             menu.tk_popup(x, y)
         finally:
-            if not IS_WINDOWS:
-                # X11：tk_popup 返回后 grab 仍在，须显式释放，否则点击菜单外不消失/
-                # 主窗卡抓取（P-026 M1 四小件）；Windows 侧 Tk 已自清，零变化不调。
-                menu.grab_release()
             self._menu_open = False
 
     def _tip(self, widget, text):
@@ -1785,7 +1789,7 @@ def run_smoke():
     check("tk missing message has hint", "python3-tk" in _tk_missing_message())
 
     class _StubSelf:
-        _menu_open = True
+        _menu_open = False
 
     class _FakeMenu:
         def __init__(self):
@@ -1800,8 +1804,8 @@ def run_smoke():
     stub = _StubSelf()
     fake = _FakeMenu()
     App._popup(stub, fake, 10, 20)
-    check("popup grab release seam",
-          fake.calls == ["popup"] + ([] if IS_WINDOWS else ["release"])
+    check("popup platform seam",
+          fake.calls == (["popup"] if IS_WINDOWS else [])   # P-027：Linux 侧整体禁用
           and stub._menu_open is False)
 
     # 10 UI 冒烟：临时数据构造 App，验证真实 tasks.json 未触碰；
