@@ -1166,27 +1166,12 @@ class App:
             self._menu_open = False
 
     def _tip(self, widget, text):
-        # text 可传 str 或 callable（P-025：传 lambda: tr(key) 则悬停时取词，切语言即跟随）
-        tip = tk.Toplevel(self.root)
-        tip.withdraw()
-        tip.overrideredirect(True)
-        self._tips.append(tip)
-        lbl = tk.Label(tip, text=text() if callable(text) else text, bg="#333", fg="white",
-                       font=self.f_small, padx=6, pady=2)
-
-        def enter(_):
-            if self.collapsed:
-                return
-            lbl.configure(text=text() if callable(text) else text)
-            tip.deiconify()
-            tip.wm_geometry(f"+{widget.winfo_rootx()}+{widget.winfo_rooty() - 24}")
-            tip.attributes("-topmost", True)
-
-        def leave(_):
-            tip.withdraw()
-
-        widget.bind("<Enter>", enter)
-        widget.bind("<Leave>", leave)
+        # P-027 四轮（2026-12-09 用户拍板）：tooltip 双平台整体移除。考古定案三重死刑：
+        # 账本无出生记录＝非需求的惯例装饰；lbl 从未 pack＝先天残疾、全平台从未显示过
+        # 文字（一直是空心白块）；Linux 侧 mutter/Xwayland 渲染损坏＋截获指针（白块咬
+        # 指针、compositor 自旋成分）。本方法保留为 no-op：7 个调用点/_tips 收口/`_poll`
+        # 守卫原样不动（单变量实验归因纯净），死代码清理归 M5。
+        return
 
     # ---------- 数据 / 渲染 ----------
     def save(self):
@@ -1480,6 +1465,7 @@ class App:
             self._pending_pill_geo = True   # P-024：开机路径 geometry 可能被吞，收敛哨兜底
             self.pill_win.deiconify()
             self.root.withdraw()
+            _crashlog("collapse (linux)")   # P-027 取证：状态转换留痕（与 expand 对称）
         else:
             self.root.geometry(f"{w}x{PILL_H}+{sw - w}+{self._pos[1]}")  # 贴死右缘：边缘热区无限宽（P-017）
             self._pending_pill_geo = True   # P-024：这一枪 geometry 可能被吞（开机自启路径），收敛哨兜底
