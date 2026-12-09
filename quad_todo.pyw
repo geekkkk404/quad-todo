@@ -243,6 +243,35 @@ def pick_font_family(root):
     return _first_present(available, FONT_FALLBACK_LINUX, FONT)
 
 
+def _motif_undecorate(win):
+    """向 WM 写 _MOTIF_WM_HINTS(flags=2, decorations=0) 去窗口装饰（P-027 方案 A 主窗）。
+    ctypes 直调 libX11（标准库纪律不破；format=32 数据必须 4 字节对齐→c_uint32 数组，
+    P-020 ctypes 纪律同族）。失败静默＝带标题栏退化，无害（P-027 教训：不留静默降级
+    的记录，此处置于 M5 补结构化降级日志）。"""
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XInternAtom.restype = ctypes.c_ulong
+        x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x11.XChangeProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+                                        ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+                                        ctypes.POINTER(ctypes.c_uint32), ctypes.c_int]
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        dpy = x11.XOpenDisplay(None)
+        if not dpy:
+            return
+        try:
+            motif = x11.XInternAtom(dpy, b"_MOTIF_WM_HINTS", False)
+            data = (ctypes.c_uint32 * 5)(2, 0, 0, 0, 0)   # flags=2 装饰位, decorations=0
+            x11.XChangeProperty(dpy, win.winfo_id(), motif, motif, 32, 0, data, 5)
+            x11.XFlush(dpy)
+        finally:
+            x11.XCloseDisplay(dpy)
+    except Exception:
+        pass
+
+
 MENU_BG, MENU_FG = "#ffffff", "#333333"                # 右键菜单白底深字
 MENU_ACTIVE_BG, MENU_ACTIVE_FG = "#2f3640", "#ffffff"  # 悬停反色（同标题栏）
 
@@ -885,16 +914,20 @@ class App:
         if IS_WINDOWS:
             root.overrideredirect(True)
         else:
-            # P-026 M2：Linux 弃 OR（探针 F/I 实锤：dock 可被 EWMH/focus_force 激活收键盘，
-            # OR 窗拿不到焦点 inline Entry 打不了字）——dock 型拿全套 panel 待遇
-            # （TYPE_DOCK + ABOVE/SKIP/STICKY，mutter 拒绝装饰=天然无框，Spike E+探针 F 双实证）
-            try:
-                root.attributes("-type", "dock")
-            except tk.TclError:
-                pass    # 非 EWMH WM 退化普通托管窗——M5 落结构化降级记录（不留静默）
+            # P-027 二轮（2026-12-09）：方案 B（单 dock 窗双态）被真机生态反噬——dock 窗
+            # 兼任主窗时焦点/IME(fcitx5)/菜单全线病变，两次全桌面冻结（详见 P-027）。
+            # 改方案 A：主窗=普通托管窗（MOTIF hints 去装饰；点击聚焦/IME/对话框全走
+            # 标准应用路径），dock 型只留给药丸（零交互面，悬停展开纯靠位置轮询）。
+            _motif_undecorate(root)
         root.attributes("-topmost", True)
         root.attributes("-alpha", 0.94)
         root.configure(bg="#f2f3f5")
+        self.pill_win = None            # Linux：药丸专用 dock Toplevel（方案 A 双窗）
+        if not IS_WINDOWS:
+            self.pill_win = tk.Toplevel(root)
+            self.pill_win.withdraw()    # 折叠时才亮
+            self.pill_win.attributes("-type", "dock")
+            self.pill_win.attributes("-topmost", True)
         self._make_icon()
 
         self._build_header()
@@ -1015,7 +1048,9 @@ class App:
 
     def _build_pill(self):
         # 纯数字药丸（P-017）：总数白、红区红，颜色即语义——悬停即展开挂不了 tooltip
-        p = tk.Frame(self.root, bg="#2f3640", cursor="hand2")
+        # 方案 A（Linux）：药丸建在独立 dock Toplevel 里，与主窗换 visibility
+        parent = self.pill_win if self.pill_win is not None else self.root
+        p = tk.Frame(parent, bg="#2f3640", cursor="hand2")
         # Tk 事件不会从子控件冒泡到父 Frame，标签必须各自绑定点击
         go = lambda e: self.expand()
         self.pill_total = tk.Label(p, text="", bg="#2f3640", fg="white",
@@ -1030,6 +1065,8 @@ class App:
         # 宽度取"99+"实测值（>99 封顶显示），避免不同 DPI/字体下数字被裁掉一半
         self.pill_w = self.f_title.measure("99+") + 12
         self.pill = p
+        if self.pill_win is not None:
+            self.pill.pack(side="top", fill="both", expand=True)   # Linux：常驻 pill_win
 
     def _make_icon(self):
         # 程序内画 32px 四象限色块图标，替代 Tk 默认"羽毛"（弹窗标题栏可见）
@@ -1408,40 +1445,52 @@ class App:
             self._add_cancel()
         sw = self.root.winfo_screenwidth()
         w = int(self.pill_w)
-        self.root.geometry(f"{w}x{PILL_H}+{sw - w}+{self._pos[1]}")  # 贴死右缘：边缘热区无限宽（P-017）
-        self._pending_pill_geo = True   # P-024：这一枪 geometry 可能被吞（开机自启路径），收敛哨兜底
-        self.header.pack_forget()
-        self.body.pack_forget()
-        self.body_arch.pack_forget()
-        self.pill.pack(side="top", fill="both", expand=True)
+        if self.pill_win is not None:
+            # 方案 A（Linux）：双窗换 visibility——药丸先亮、主窗再藏，无桌面穿透闪烁
+            self.pill_win.geometry(f"{w}x{PILL_H}+{sw - w}+{self._pos[1]}")  # 贴死右缘（P-017）
+            self._pending_pill_geo = True   # P-024：开机路径 geometry 可能被吞，收敛哨兜底
+            self.pill_win.deiconify()
+            self.root.withdraw()
+        else:
+            self.root.geometry(f"{w}x{PILL_H}+{sw - w}+{self._pos[1]}")  # 贴死右缘：边缘热区无限宽（P-017）
+            self._pending_pill_geo = True   # P-024：这一枪 geometry 可能被吞（开机自启路径），收敛哨兜底
+            self.header.pack_forget()
+            self.body.pack_forget()
+            self.body_arch.pack_forget()
+            self.pill.pack(side="top", fill="both", expand=True)
+            self.root.attributes("-alpha", 0.85)
         self.collapsed = True
         self._ptr_at_collapse = (self.root.winfo_pointerx(),
                                  self.root.winfo_pointery())
         self._update_pill()
-        self.root.attributes("-alpha", 0.85)
 
     def expand(self):
         if not self.collapsed:
             return
         self.collapsed = False
         self._pending_pill_geo = False   # 已展开，收敛哨作废
-        self.pill.pack_forget()
-        self.header.pack(side="top", fill="x")
+        if self.pill_win is not None:
+            # 方案 A（Linux）：主窗先亮、药丸再藏（避免桌面穿透闪烁）；内容 pack 关系不变
+            self.root.deiconify()
+            self.pill_win.withdraw()
+        else:
+            self.pill.pack_forget()
+            self.header.pack(side="top", fill="x")
         self._apply_view()
         # 贴着药丸展开（屏幕右缘、同一高度），指针必然落进窗口内；
-        # 若展开到别处而指针停在药丸上，会陷入"展开-折叠"死循环
+        # 若展开到别处而指针停在药丸上，会陷入"展开-折叠"死循环（P-003）
         sw = self.root.winfo_screenwidth()
-        x = max(0, sw - W)   # 右缘与贴边药丸对齐，折叠/展开不横跳
+        x = max(0, sw - W)   # 右缘与贴边药丸对齐，折叠/展开不横跳（P-017）
         # y 钳回屏内：药丸贴屏底时（P-023 clamp 后的合法位置）直接展开会下半出屏；
         # 窗体仍覆盖药丸区，指针必落窗内（P-003 假设不破）
         y = max(0, min(self._pos[1], self.root.winfo_screenheight() - H))
         self._pos = [x, y]
         self.root.geometry(f"{W}x{H}+{x}+{y}")
-        self.root.attributes("-alpha", 0.94)
-        if not IS_WINDOWS:
-            # dock 窗自激活（探针 I 实锤：mutter/Xwayland 接受 focus_force）——
-            # 无 X 级焦点时 inline Entry 收不到键盘；Windows 侧 OR 窗零变化不调
-            self.root.focus_force()
+        if IS_WINDOWS:
+            self.root.attributes("-alpha", 0.94)
+        else:
+            self.root.focus_force()      # 托管窗标准激活兜底（点击聚焦为主路径）
+            _crashlog("expand (linux)")  # P-027 取证：状态转换留痕（死亡根因协议同向）
 
     def _update_pill(self):
         undone = sum(1 for t in self.tasks
@@ -1528,6 +1577,15 @@ class App:
         # 探针实测会话中途手动 --collapsed 不复现，属开机窗口期特有；对策与 P-023 clamp
         # 同款收敛式：不到位就整串重发（250ms 一拍），到位即撤哨，健康路径零扰动。
         w = int(self.pill_w)
+        if self.pill_win is not None:
+            # 方案 A（Linux）：收敛目标=pill_win（root 已藏起）
+            if (self.pill_win.winfo_width() == w
+                    and self.pill_win.winfo_height() == PILL_H):
+                self._pending_pill_geo = False
+                return
+            sw = self.root.winfo_screenwidth()
+            self.pill_win.geometry(f"{w}x{PILL_H}+{sw - w}+{self._pos[1]}")
+            return
         if self.root.winfo_width() == w and self.root.winfo_height() == PILL_H:
             self._pending_pill_geo = False
             return
