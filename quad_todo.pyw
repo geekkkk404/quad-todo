@@ -1060,6 +1060,8 @@ class App:
         self._top_hwnd = None          # 主窗顶层 HWND（惰性解析，topmost 自愈用，P-020）
         self._band_loss_logged = False  # 带掉取证日志的每事件闩（健康拍复位，防洪）
         self._tips = []                # 全部 tooltip Toplevel：映射中暂停自愈，防重申把 tooltip 盖住
+        self._modal_open = False       # 模态弹窗可视锚（Linux 折叠守卫自愈的豁免条件，M3）
+        self._stuck_out = 0            # 指针连续离窗拍数（守卫粘住自愈的计时器，M3）
         self.auto = tk.BooleanVar(value=self.data.get("window", {}).get("auto", True))
 
         global _FONT_FAMILY
@@ -1280,12 +1282,14 @@ class App:
         if self._editing:
             return
         self._editing = True
+        self._modal_open = True
         try:
             dlg = SettingsDialog(self)
             dlg.show()
             dlg.wait_window()
         finally:
             self._editing = False
+            self._modal_open = False
 
     def _title_menu(self, event):
         if not IS_WINDOWS:
@@ -1400,6 +1404,7 @@ class App:
         if self._editing:
             return
         self._editing = True
+        self._modal_open = True
         try:
             dlg = EditDialog(self.root, tr("edit_title"), tr("edit_prompt"), task["title"])
             dlg.show()
@@ -1407,6 +1412,7 @@ class App:
             new = dlg.result
         finally:
             self._editing = False  # 异常路径同样复位（P-014 教训同款 try/finally）
+            self._modal_open = False
         if new is not None and new.strip():
             task["title"] = new.strip()
             self.save()
@@ -1445,12 +1451,14 @@ class App:
         if not n:
             return
         self._editing = True
+        self._modal_open = True
         self.root.attributes("-topmost", False)
         ok = messagebox.askyesno(tr("clear_title"),
                                  tr("clear_confirm").format(n=n),
                                  parent=self.root)
         self.root.attributes("-topmost", True)
         self._editing = False
+        self._modal_open = False
         if ok:
             self.tasks[:] = [t for t in self.tasks if not t.get("archived")]
             self.save()
@@ -1772,6 +1780,34 @@ class App:
         self.root.geometry(f"{w}x{PILL_H}+{sw - w}+{self._pos[1]}")
 
     def _poll(self):
+        # P-027/M3 折叠守卫自愈（Linux 丢事件环境的机制无关兜底，Windows 零改动）：
+        # 指针连续离窗 10s 取证一行「哪个守卫粘住了」、12s 强制放行。真实拖拽/弹窗
+        # 交互中指针必在窗或弹窗上（inside=True 归零计时），永不误触发；_modal_open
+        # 豁免模态弹窗场景。菜单旗标另以伪菜单实际映射状态实时纠偏。
+        if IS_LINUX:
+            if self._menu_open and self.pseudo is not None \
+                    and not self.pseudo.winfo_ismapped():
+                self._menu_open = False
+            if not self._pointer_inside():
+                self._stuck_out += 1
+                stuck = self._pressing or self._editing or self._menu_open
+                if stuck and not self._modal_open:
+                    if self._stuck_out == 40:
+                        _crashlog("no-collapse: guards stuck pressing=%s editing=%s "
+                                  "menu_open=%s" % (self._pressing, self._editing,
+                                                    self._menu_open))
+                    if self._stuck_out >= 48:
+                        _crashlog("no-collapse: guards force-released")
+                        self._pressing = False
+                        self._editing = False
+                        if self._add_cancel:
+                            self._add_cancel()
+                        self._menu_open = False
+                        self._stuck_out = 0
+                elif self._stuck_out >= 60:
+                    self._stuck_out = 0
+            else:
+                self._stuck_out = 0
         # topmost 重申有 z 序副作用（主窗插回 topmost 带顶），拖动/对话框/右键菜单期间
         # 跳过，tooltip 映射中也跳过——否则会把 tooltip 压到主窗之下（deepl-quick P-016 同款教训）。
         # clamp/P-024 收敛哨同样动几何，不碰交互中的窗口，共用同一守卫块。
