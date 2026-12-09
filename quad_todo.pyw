@@ -882,7 +882,16 @@ class App:
         self.f_small = tkfont.Font(family=_FONT_FAMILY, size=9)
 
         root.title(tr("app_title"))
-        root.overrideredirect(True)
+        if IS_WINDOWS:
+            root.overrideredirect(True)
+        else:
+            # P-026 M2：Linux 弃 OR（探针 F/I 实锤：dock 可被 EWMH/focus_force 激活收键盘，
+            # OR 窗拿不到焦点 inline Entry 打不了字）——dock 型拿全套 panel 待遇
+            # （TYPE_DOCK + ABOVE/SKIP/STICKY，mutter 拒绝装饰=天然无框，Spike E+探针 F 双实证）
+            try:
+                root.attributes("-type", "dock")
+            except tk.TclError:
+                pass    # 非 EWMH WM 退化普通托管窗——M5 落结构化降级记录（不留静默）
         root.attributes("-topmost", True)
         root.attributes("-alpha", 0.94)
         root.configure(bg="#f2f3f5")
@@ -1365,6 +1374,8 @@ class App:
         ent.bind("<Escape>", cancel)
         ent.bind("<FocusOut>", cancel)
         ent.focus_set()
+        if not IS_WINDOWS:
+            self.root.focus_force()   # 同 expand：dock 窗无 X 级焦点时 Entry 收不到键盘（P-026 M2）
 
     # ---------- 折叠 / 展开 / 位置 ----------
     def _restore_pos(self):
@@ -1423,6 +1434,10 @@ class App:
         self._pos = [x, y]
         self.root.geometry(f"{W}x{H}+{x}+{y}")
         self.root.attributes("-alpha", 0.94)
+        if not IS_WINDOWS:
+            # dock 窗自激活（探针 I 实锤：mutter/Xwayland 接受 focus_force）——
+            # 无 X 级焦点时 inline Entry 收不到键盘；Windows 侧 OR 窗零变化不调
+            self.root.focus_force()
 
     def _update_pill(self):
         undone = sum(1 for t in self.tasks
