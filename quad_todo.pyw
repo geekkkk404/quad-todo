@@ -248,13 +248,14 @@ def pick_font_family(root):
 
 def _motif_undecorate(win):
     """向 WM 写 _MOTIF_WM_HINTS(flags=2, decorations=0) 去窗口装饰（P-028 修复版）。
-    三条 X11 现实入码（探针 M 全链路实锤）：①调用前窗必须已物化（调用方先 update()）；
-    ②写入目标＝「winfo_id 的直接父窗」＝Tk 的 wrapper——X11 顶层窗是三层结构
-    （mutter frames 窗 > Tk wrapper > 内窗），此前一路爬到根直接子窗＝爬过头写到了
-    mutter 的 frames 窗上，而 mutter 读的是 Tk wrapper→标题栏永不去除；③Xlib 的
-    format=32 数据按 long（64 位）读取，缓冲必须 c_ulong（c_uint32 会栈越读出垃圾，
-    P-020 ctypes 纪律同族）；X 异步错误 except 接不住→吞错 handler 按连接隔离兜底。
-    Tk wrapper 在藏/亮循环中稳定不重建（探针 M 实锤）→init 写一次永久生效。"""
+    四条 X11 现实入码（探针 M/验收 segfault 实锤）：①调用前窗必须已物化（调用方先
+    update()）；②写入目标＝「winfo_id 的直接父窗」＝Tk 的 wrapper——X11 顶层窗是
+    三层结构（mutter frames 窗 > Tk wrapper > 内窗），爬到根直接子窗＝爬过头写到
+    mutter 的 frames 窗上；③Xlib 的 format=32 数据按 long（64 位）读取，缓冲必须
+    c_ulong（c_uint32 会栈越读出垃圾）；④**XSetErrorHandler 是线程全局而非按连接
+    隔离**——装完不恢复＝劫持 Tk 连接的错误处理，Tk 的瞬态 X 错误全部路由进 ctypes
+    回调→GIL 重入→间歇性 SIGSEGV（M3 验收两次崩溃+探针 N 稳定复现的根因）。
+    故吞错 handler 只在本函数窗口内安装、finally 恢复原 handler。"""
     try:
         x11 = ctypes.CDLL("libX11.so.6")
         x11.XOpenDisplay.restype = ctypes.c_void_p
@@ -273,10 +274,12 @@ def _motif_undecorate(win):
         dpy = x11.XOpenDisplay(None)
         if not dpy:
             return
-        # 吞错 handler：本函数的一切 X 错误只退化不致命（错误处理器按连接隔离）
+        # 吞错 handler 只罩本函数自身的 X 调用（防 BadWindow 退化成致命），用完必恢复
         _ErrCb = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
         _swallow = _ErrCb(lambda _d, _e: 1)
-        x11.XSetErrorHandler(_swallow)
+        x11.XSetErrorHandler.restype = ctypes.c_void_p
+        x11.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+        _old = x11.XSetErrorHandler(ctypes.cast(_swallow, ctypes.c_void_p))
         try:
             rt, pa = ctypes.c_ulong(), ctypes.c_ulong()
             kids = ctypes.POINTER(ctypes.c_ulong)()
@@ -294,6 +297,7 @@ def _motif_undecorate(win):
             x11.XChangeProperty(dpy, wrapper, motif, motif, 32, 0, data, 5)
             x11.XFlush(dpy)
         finally:
+            x11.XSetErrorHandler(_old)   # 线程全局恢复——不恢复＝劫持 Tk 连接（教训④）
             x11.XCloseDisplay(dpy)
     except Exception:
         pass
@@ -1003,11 +1007,10 @@ class PseudoMenu(tk.Toplevel):
             self.focus_set()
             app._menu_open = True    # P-014 同语义：菜单开着，暂停自动折叠
         except tk.TclError:
-            # 竞态兜底：菜单被先行销毁/撤下时静默收场，绝不让 TclError 逃出回调
-            self._closing = True
+            # 竞态兜底：撤下收场，绝不让 TclError 逃出回调；壳保留供复用
             self.app._menu_open = False
             try:
-                self.destroy()
+                self.withdraw()
             except tk.TclError:
                 pass
         finally:
@@ -1026,10 +1029,10 @@ class PseudoMenu(tk.Toplevel):
         except tk.TclError:
             pass
         self.app._menu_open = False
-        try:
-            self.destroy()
-        except tk.TclError:
-            pass
+        # 常驻壳只撤下不销毁（同 Windows ctx_menu 复用语义）；瞬时闭锁防
+        # withdraw 引发的 FocusOut 重入，解除后可再开
+        self.withdraw()
+        self._closing = False
 
 
 class App:
