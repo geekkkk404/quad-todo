@@ -1,7 +1,7 @@
 # QuadTodo
 
 > 桌面四象限（艾森豪威尔矩阵）待办小窗 — 置顶、可折叠贴边、纯本地、零依赖、中英双语界面。
-> A pinned, collapsible Eisenhower-matrix to-do widget for Windows. Pure tkinter, zero dependencies, bilingual UI (中文 / English).
+> A pinned, collapsible Eisenhower-matrix to-do widget for Windows & Linux. Pure tkinter, zero dependencies, bilingual UI (中文 / English).
 
 <p align="center">
   <img src="assets/shot-main-zh.png" alt="QuadTodo 主界面：四象限待办" width="620"><br>
@@ -10,7 +10,7 @@
 
 当前版本：**v0.9** ・ License：[MIT](LICENSE)
 
-**最快上手（推荐）**：点击本仓库页面上方的 **Releases / 发行版** 入口，下载最新的 `QuadTodo-v*-win64-portable.zip`，解压后双击 `QuadTodo.bat` —— 内置运行时，无需安装 Python。
+**最快上手（推荐）**：点击本仓库页面上方的 **Releases / 发行版** 入口，下载最新的 `QuadTodo-v*-win64-portable.zip`，解压后双击 `QuadTodo.bat` —— 内置运行时，无需安装 Python。Linux 用户请看下方 [Linux](#linux) 章节（源码直跑）。
 
 - Gitee 发行版（国内推荐）：<https://gitee.com/geekkkk404/quad-todo/releases>
 - GitHub Releases：<https://github.com/geekkkk404/quad-todo/releases/latest>
@@ -40,6 +40,7 @@
 - Windows 10 / 11
 - 绿色免安装包：无任何外部依赖，开箱即用
 - 源码运行：Python 3.8+
+- Linux：源码直跑，见下方 [Linux](#linux) 章节
 
 ## 使用
 
@@ -62,6 +63,28 @@
 - **开机自启**：写入注册表 HKCU Run 键（免管理员），登录后自动运行并直接折叠成右缘药丸。勾选框每次打开都实时读注册表（唯一事实源），勾选即生效。
 - **看门狗保活**（默认关）：注册一条计划任务，每 30 分钟兜底 + 系统退出待机时即时检查；进程意外死亡（他杀/崩溃，取证日志 `%TEMP%\qt_exit.log` 留痕）后自动拉活。你主动退出（✕ / 右键菜单 → 退出）不会被拉活——看门狗读退出日志区分「主动退出」与「意外死亡」。状态行以任务计划程序为准；任务被手删后，下次启动自动补注册。
 
+## Linux
+
+同一份代码源码直跑（单文件，零第三方依赖）：
+
+```bash
+python3 quad_todo.pyw
+```
+
+- **依赖**：系统 Python 3 + Tk 包（Windows 官方 Python 自带，Linux 发行版普遍拆为独立包）。缺失时启动会直接打印对应安装命令，不会甩裸堆栈：
+
+  | 发行版 | 安装命令 |
+  |---|---|
+  | Debian / Ubuntu / Mint | `sudo apt install python3-tk` |
+  | Fedora / RHEL 系 | `sudo dnf install python3-tkinter` |
+  | Arch 系 | `sudo pacman -S tk` |
+  | openSUSE | `sudo zypper install python3-tk` |
+
+- **支持面声明**：GNOME（Wayland 会话经 Xwayland，及原生 X11 会话）实测可用；其余桌面尽力兼容、未实测不承诺。
+- **开机自启与看门狗**：设置弹窗勾选即生效。自启落 `~/.config/autostart/quad-todo.desktop`（Freedesktop 规范，登录后直接折叠成右缘药丸）；看门狗为 systemd user timer（每 30 分钟兜底检查，意外死亡自动拉活、主动退出不拉活），取证日志在 `~/.local/state/quad-todo/qt_exit.log`。
+- **自动折叠（可选权限）**：光标移到桌面/原生应用上后的自动折叠依赖内核指针事件，需把用户加入 `input` 组：`sudo usermod -aG input $USER`（重新登录生效）。不加也能正常用：窗口之间移动照常自动折叠，仅「光标停在桌面不动」这一种场景退化为手动折叠（点药丸即可展开）。
+- **已知差异**：光标在原生桌面停住不动时不自动折叠（稍晃即折）；多屏环境的越界钳回未适配（单屏正常）。
+
 ## 自定义
 
 - 窗口默认尺寸：`quad_todo.pyw` 顶部 `W, H`
@@ -71,7 +94,7 @@
 
 ## English
 
-QuadTodo is a pinned, borderless Eisenhower-matrix (four-quadrant) to-do widget for Windows.
+QuadTodo is a pinned, borderless Eisenhower-matrix (four-quadrant) to-do widget for Windows & Linux.
 It always stays on top, auto-collapses into a tiny numeric pill at the screen edge when the
 mouse leaves, and keeps all data in a single local JSON file. Pure Python standard library
 (tkinter), zero third-party dependencies.
@@ -86,8 +109,11 @@ mouse leaves, and keeps all data in a single local JSON file. Pure Python standa
 1. Open the **Releases** page (button at the top of this repo page) and download the latest
    `QuadTodo-v*-win64-portable.zip` — the runtime is bundled, no Python needed. Unzip and
    double-click `QuadTodo.bat`.
-2. Or run from source: download `quad_todo.pyw`, double-click (Python 3.8+ required,
-   standard library only).
+2. Or run from source: download `quad_todo.pyw` and double-click (Windows, Python 3.8+),
+   or run `python3 quad_todo.pyw` on Linux — needs the distro Tk package (e.g.
+   `sudo apt install python3-tk`; the app prints the exact command if missing).
+   GNOME (Wayland via Xwayland, and native X11) is tested; other desktops are best-effort.
+   See the Chinese [Linux](#linux) section for autostart / watchdog / permissions details.
 3. Gitee mirror (China): <https://gitee.com/geekkkk404/quad-todo/releases>
 
 ### Features
