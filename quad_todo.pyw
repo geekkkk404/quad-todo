@@ -3,7 +3,8 @@
 置顶、无边框、自动折叠贴边（鼠标移上去展开），数据纯本地（脚本同目录 tasks.json）。
 用法：双击运行；`python quad_todo.pyw --smoke` 为自检模式；
 `--collapsed` 启动即折叠成贴边药丸（开机自启命令自带，手动双击不带、仍开完整窗）；
-`--watchdog-check` 为看门狗短命检查模式（计划任务触发：判活→读取证日志→该拉就拉→即退）；
+`--watchdog-check` 为看门狗短命检查模式（Windows=计划任务触发；Linux=systemd user timer
+触发 oneshot service：判活→读取证日志→该拉就拉→即退）；
 `--data <path>` 用指定数据文件启动（测试/截图的演示实例：数据、取证日志、互斥三件
 随之隔离，与真实 tasks.json 及其常驻实例互不干扰）。
 Linux：源码直跑 `python3 quad_todo.pyw`（P-026 适配施工中，需系统 python3-tk 包，
@@ -28,6 +29,8 @@ IS_LINUX = sys.platform.startswith("linux")
 
 if IS_WINDOWS:
     import winreg        # 仅 Windows 存在此模块；Linux 自启 M3 落 ~/.config/autostart/*.desktop
+if IS_LINUX:
+    import fcntl         # 仅 Linux 存在此模块；M4 flock 单实例互斥（锁件不 unlink）
 
 
 def tk_install_cmd(distro_id):
@@ -91,11 +94,14 @@ XDG_AUTOSTART_FILE = os.path.join(_XDG_CONFIG, "autostart", "quad-todo.desktop")
 _SYSTEM_AUTOSTART_FILE = "/etc/xdg/autostart/quad-todo.desktop"   # 系统级同名条目（Freedesktop 规范）
 if IS_WINDOWS:
     CRASH_LOG = os.path.join(tempfile.gettempdir(), "qt_exit.log")   # 取证日志（deepl-quick U-006 同机制）
+    SESSION_ENV_FILE = None                                          # Linux 专用（M4 复活环境快照），Windows 恒 None
 else:
     # P-026 铁律：Linux 取证日志绝不落 /tmp（重启即清，尸检证据全毁；Windows %TEMP%
-    # 可过重启，此差异易踩）——骨架期先落 $XDG_STATE_HOME/quad-todo/，M4 正式双轨
+    # 可过重启，此差异易踩）——M4 双轨落定：生产实例走 $XDG_STATE_HOME（跨重启留存，
+    # 尸检证据在），演示实例随 --data 落 <data>.exit.log（main() 分派）
     _state_home = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
     CRASH_LOG = os.path.join(_state_home, "quad-todo", "qt_exit.log")
+    SESSION_ENV_FILE = os.path.join(_state_home, "quad-todo", "session.env")  # 复活实例的 DISPLAY 等环境注入源（M4）
 SINGLE_INSTANCE_MUTEX = "quad_todo_singleton"                    # 防双开互斥名（看门狗判活也用它）
 WATCHDOG_TASK_NAME = r"\quad-todo\watchdog"                      # 计划任务路径（任务计划程序可见，透明）
 WATCHDOG_INTERVAL_MIN = 30                                       # 周期兜底检查间隔（分钟）
@@ -105,6 +111,11 @@ WD_SUBSCRIPTION_ESCAPED = (
     '&lt;QueryList&gt;&lt;Query Id="0" Path="System"&gt;'
     '&lt;Select Path="System"&gt;' + WD_EVENT_QUERY + '&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;'
 )
+# Linux（M4）：systemd user 单元对（任务计划程序 \quad-todo\watchdog 的同位物）
+WD_SYSTEMD_NAME = "quad-todo-watchdog"
+WD_UNIT_DIR = os.path.join(_XDG_CONFIG, "systemd", "user")
+SESSION_ENV_KEYS = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",          # 复活实例需要的图形环境键
+                    "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")       # （session.env 快照按此序写）
 
 QUADS = [
     (1, "重要且紧急", "#c0392b", "立即做"),
@@ -526,11 +537,36 @@ def _lost_topmost_band(hwnd, x, y, w, h):
 
 # ---------------------------------------------------------------- 单实例互斥（防双开 + 看门狗判活）
 
-def acquire_single_instance(name=SINGLE_INSTANCE_MUTEX):
-    """防双开：自启药丸常驻时再手动双击会叠出两枚。成功分支的互斥句柄刻意随进程
-    存活不关闭；互斥创建失败宁可放行也不拦启动（fail-open）。
-    Linux 骨架期无锁放行——M4 落 fcntl.flock（$XDG_RUNTIME_DIR 锁文件，不 unlink）。"""
+def _xdg_runtime_dir():
+    """$XDG_RUNTIME_DIR（缺省 /run/user/<uid>，systemd 发行版登录即有）——flock 锁件落点。"""
+    return os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+
+
+def _flock_lock_path(name, runtime_dir):
+    """纯函数：互斥名 → flock 锁件路径（smoke 可测；演示实例互斥名同走此派生）。"""
+    return os.path.join(runtime_dir, f"{name}.lock")
+
+
+def acquire_single_instance(name=SINGLE_INSTANCE_MUTEX, runtime_dir=None):
+    """防双开：自启药丸常驻时再手动双击会叠出两枚（X99 双实例叠影事故的结构件）。
+    成功分支的 fd 刻意随进程存活不关闭（Windows 互斥句柄同语义），进程死亡内核即放锁；
+    锁件**不 unlink**——unlink 会制造「旧 inode 持锁 vs 新文件后来居上」的双持锁窗口。
+    锁件建不出/上锁失败（非占用类）宁可放行也不拦启动（fail-open，Windows 同判法）。
+    BlockingIOError 是 OSError 子类必须先捕，否则误入 fail-open 把双开放进来（P-029 防复发）。"""
     if not IS_WINDOWS:
+        path = _flock_lock_path(name, runtime_dir or _xdg_runtime_dir())
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            return True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:                  # 锁被占 = 已有实例
+            os.close(fd)
+            return False
+        except OSError:                          # 占用以外的上锁失败 → fail-open
+            os.close(fd)
+            return True
         return True
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     handle = k32.CreateMutexW(None, False, name)
@@ -542,11 +578,24 @@ def acquire_single_instance(name=SINGLE_INSTANCE_MUTEX):
     return True
 
 
-def _instance_alive(name=SINGLE_INSTANCE_MUTEX):
-    """试创互斥判活（看门狗用）：ERROR_ALREADY_EXISTS=183 → 有活实例。成功=无实例
-    （句柄立即关闭，让位给随后复活的实例）。fail-closed：句柄拿不到当「活着」，绝不误拉。
-    Linux 骨架期恒报「无实例」——M4 与 flock 同批落地（看门狗 Linux 侧=systemd timer）。"""
+def _instance_alive(name=SINGLE_INSTANCE_MUTEX, runtime_dir=None):
+    """试锁判活（看门狗用）：锁被占=有活实例；试锁成功=无实例（fd 立即关闭，让位给
+    随后复活的实例）。fail-closed：锁件开不出/上锁异常一律当「活着」，绝不误拉（Windows 同判法）。"""
     if not IS_WINDOWS:
+        path = _flock_lock_path(name, runtime_dir or _xdg_runtime_dir())
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            return True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:                  # 锁被占 = 有活实例
+            os.close(fd)
+            return True
+        except OSError:                          # fail-closed：判不出当「活着」
+            os.close(fd)
+            return True
+        os.close(fd)
         return False
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     handle = k32.CreateMutexW(None, False, name)
@@ -634,6 +683,11 @@ def autostart_disable(key_path=RUN_KEY_PATH):
 # Windows 手里——检查进程被杀也无所谓，下个周期照常再跑，「谁看门看门狗」的递归在
 # OS 层终结。触发器=每 30 分钟周期兜底 + 待机唤醒事件（507）即时检查（双侧死亡窗都
 # 与待机转换重合）；登录场景由自启承担，双触发会在登录瞬间三实例竞态，不重复注册。
+# Linux（P-026 M4）：同构映射=systemd user timer（30 分钟兜底）触发 oneshot service
+# 跑本检查；退出待机即时触发无用户态对应物（systemd ≥256 的 OnResumeSec 记二期候选）。
+# 复活实例的图形环境经 session.env 快照（主实例每次启动重写）+ EnvironmentFile 注入
+# ——user manager 环境无 DISPLAY，不注入则复活体连不上 X；service 用 KillMode=none，
+# 否则检查进程退出时 systemd 清 cgroup 会把同组的复活实例一并 SIGKILL。
 
 def _watchdog_paths():
     """(exe, script)：pythonw 优先（免控制台闪现）。脚本路径取 __file__ 而非
@@ -719,9 +773,89 @@ def _schtasks(args):
                            f"{detail.decode('mbcs', errors='replace')[:200]}")
 
 
+def _wd_service_unit(python, script, env_file):
+    """systemd user service 单元内容（纯函数，smoke 可测）：oneshot 跑一次 --watchdog-check
+    即退。EnvironmentFile 前导 - = 快照缺失不致命（开机后 GUI 首跑之前还没有快照）；
+    KillMode=none 是复活体存活的关键——默认 control-group 会在检查进程退出时把同 cgroup
+    的复活实例一并 SIGKILL（systemd ≥254 会告警 deprecated，预期内；systemd-run scope
+    替代方案记二期）。
+    防复发（2026-12-10 真机 216/GROUP）：勿给 user 单元加 SupplementaryGroups=——
+    user manager 无 CAP_SETGID，组不在 manager 启动时刻的补组快照里即 EPERM 硬失败
+    （服务整条起不来，比复活体降级更糟）；组在快照里时补了也纯冗余。复活体的 evdev
+    权限只能等 manager 重启/re-login 后自然继承（降级通道已文档化）。"""
+    return f'''[Unit]
+Description=QuadTodo watchdog: revive after silent process death; skips revive when the last exit was clean (user closed)
+
+[Service]
+Type=oneshot
+EnvironmentFile=-{env_file}
+ExecStart="{python}" "{script}" --watchdog-check
+# KillMode=none: the revived instance is spawned in this service's cgroup and must survive the check exiting
+KillMode=none
+'''
+
+
+def _wd_timer_unit(interval_min):
+    """systemd user timer 单元内容（纯函数）：登录后 interval 分首查（OnBootSec 相对
+    user manager 启动），此后每查一次重锚 interval（OnUnitActiveSec，对齐 Windows
+    TimeTrigger 的 PT30M 重复；退出待机即时触发无用户态对应物，二期）。"""
+    return f'''[Unit]
+Description=QuadTodo watchdog timer ({interval_min} min fallback checks)
+
+[Timer]
+OnBootSec={interval_min}min
+OnUnitActiveSec={interval_min}min
+
+[Install]
+WantedBy=timers.target
+'''
+
+
+def _session_env_content(env=None):
+    """纯函数：环境字典 → EnvironmentFile 文本（仅取图形相关键、有值才写、按
+    SESSION_ENV_KEYS 稳定排序）。空会话 → 空串（调用方另有显示环境门槛，双保险）。"""
+    env = os.environ if env is None else env
+    return "".join(f"{k}={env[k]}\n" for k in SESSION_ENV_KEYS if env.get(k))
+
+
+def _write_session_env():
+    """主/演示实例每次启动重写 session.env（M4）：systemd 看门狗 service 经
+    EnvironmentFile 把它注入复活实例——user manager 环境无 DISPLAY，不注入则复活体
+    连不上 X。仅在有显示环境的会话里写（SSH 无头启动不会把它覆盖成空文件）；失败
+    绝不影响主启动。"""
+    if not any(os.environ.get(k) for k in ("DISPLAY", "WAYLAND_DISPLAY")):
+        return
+    try:
+        os.makedirs(os.path.dirname(SESSION_ENV_FILE), exist_ok=True)  # 演示实例路径不落 state 目录，此处可能是首次创建
+        with open(SESSION_ENV_FILE, "w", encoding="utf-8") as f:
+            f.write(_session_env_content())
+    except OSError:
+        pass
+
+
+def _systemctl_user(args):
+    """systemctl --user 子进程封装：失败抛 RuntimeError（rc+输出摘要；_schtasks 同判法）。"""
+    try:
+        p = subprocess.run(["systemctl", "--user"] + args, capture_output=True)
+    except OSError as e:
+        raise RuntimeError(f"systemctl spawn failed: {e}")
+    if p.returncode != 0:
+        detail = ((p.stderr or b"") + (p.stdout or b"")).strip()
+        raise RuntimeError(f"systemctl --user {' '.join(args)} exit {p.returncode}: "
+                           f"{detail.decode('utf-8', errors='replace')[:200]}")
+
+
 def watchdog_task_registered(task_name=WATCHDOG_TASK_NAME):
     if not IS_WINDOWS:
-        return False             # M4：Linux=systemd user timer（拍板 timer 先行，service 秒级记二期）
+        # systemd user timer（拍板 timer 先行；service Restart=on-failure 秒级模式记二期）：
+        # registered = timer 处于 enabled。disable 路径删单元文件，残留 disabled 只可能来自
+        # 用户手改，按未注册处理让自愈重挂（Windows registered=计划任务存在 同位语义）。
+        try:
+            p = subprocess.run(["systemctl", "--user", "is-enabled", f"{WD_SYSTEMD_NAME}.timer"],
+                               capture_output=True)
+        except OSError:
+            return False
+        return p.returncode == 0 and p.stdout.decode(errors="replace").strip() == "enabled"
     try:
         _schtasks(["/query", "/tn", task_name])
         return True
@@ -730,10 +864,23 @@ def watchdog_task_registered(task_name=WATCHDOG_TASK_NAME):
 
 
 def watchdog_task_enable(task_name=WATCHDOG_TASK_NAME, arm_triggers=True):
-    """upsert：XML 落临时文件（UTF-16，schtasks 要求）→ /f 覆盖注册（幂等）。
-    动作指向当前 pythonw+脚本，仓库移动后重存一次设置即自愈。"""
+    """upsert：单元文件落 ~/.config/systemd/user/ → daemon-reload → enable+restart
+    （已在跑也重锚，schtasks /f 覆盖同语义）。动作指向当前 python3+脚本，脚本/解释器
+    移动后重存一次设置即自愈。arm_triggers 为 Windows 侧 smoke 参数，Linux 恒武装。"""
     if not IS_WINDOWS:
-        return                   # M4：同上
+        os.makedirs(WD_UNIT_DIR, exist_ok=True)
+        units = (
+            (f"{WD_SYSTEMD_NAME}.service",
+             _wd_service_unit(sys.executable, os.path.abspath(__file__), SESSION_ENV_FILE)),
+            (f"{WD_SYSTEMD_NAME}.timer", _wd_timer_unit(WATCHDOG_INTERVAL_MIN)),
+        )
+        for fname, content in units:
+            with open(os.path.join(WD_UNIT_DIR, fname), "w", encoding="utf-8") as f:
+                f.write(content)
+        _systemctl_user(["daemon-reload"])                        # 新单元文件入 manager 视野
+        _systemctl_user(["enable", f"{WD_SYSTEMD_NAME}.timer"])   # 登录自启（登录场景主实例由 .desktop 承担，timer 只是兜底哨）
+        _systemctl_user(["restart", f"{WD_SYSTEMD_NAME}.timer"])
+        return
     xml = _watchdog_task_xml(arm_triggers=arm_triggers)
     fd, tmp = tempfile.mkstemp(suffix=".xml")
     try:
@@ -748,9 +895,22 @@ def watchdog_task_enable(task_name=WATCHDOG_TASK_NAME, arm_triggers=True):
 
 
 def watchdog_task_disable(task_name=WATCHDOG_TASK_NAME):
-    """幂等：任务不存在时静默成功（空目录 \\quad-todo 残留无害）。"""
+    """幂等：任务/单元不存在时静默成功（disable 失败忽略、文件删除失败忽略）。"""
     if not IS_WINDOWS:
-        return                   # M4：同上
+        try:
+            _systemctl_user(["disable", "--now", f"{WD_SYSTEMD_NAME}.timer"])
+        except RuntimeError:
+            pass
+        for fname in (f"{WD_SYSTEMD_NAME}.service", f"{WD_SYSTEMD_NAME}.timer"):
+            try:
+                os.remove(os.path.join(WD_UNIT_DIR, fname))
+            except OSError:
+                pass
+        try:
+            _systemctl_user(["daemon-reload"])
+        except RuntimeError:
+            pass
+        return
     try:
         _schtasks(["/delete", "/f", "/tn", task_name])
     except RuntimeError:
@@ -783,11 +943,20 @@ def wd_should_revive(tail):
 
 
 def _watchdog_revive():
-    """拉活。CREATE_BREAKAWAY_FROM_JOB 优先：计划任务给实例配作业对象，分离后复活体
-    不随任务收尾连坐（deepl-quick 实测复活体存活 2m50s > PT2M 执行限）；作业拒绝
-    分离时退普通 Popen。pythonw 无窗口，两秒后父进程即退。"""
+    """拉活。Windows：CREATE_BREAKAWAY_FROM_JOB 优先——计划任务给实例配作业对象，分离后
+    复活体不随任务收尾连坐（deepl-quick 实测复活体存活 2m50s > PT2M 执行限）；作业拒绝
+    分离时退普通 Popen。pythonw 无窗口，两秒后父进程即退。
+    Linux（M4）：检查进程跑在 systemd user service 里，无作业对象可挣；start_new_session
+    断终端连坐（SSH 手跑 --watchdog-check 场景防 SIGHUP，systemd 下无终端无害）；复活体
+    在检查进程退出后存活靠 service 的 KillMode=none。"""
     if not IS_WINDOWS:
-        return                   # M4：Linux 拉活由 systemd timer 承担
+        exe, script = _watchdog_paths()
+        cmd = [exe, script, "--collapsed", "--revived"]
+        try:
+            subprocess.Popen(cmd, start_new_session=True)
+        except OSError:
+            subprocess.Popen(cmd)
+        return
     exe, script = _watchdog_paths()
     cmd = [exe, script, "--collapsed", "--revived"]
     try:
@@ -797,10 +966,9 @@ def _watchdog_revive():
 
 
 def run_watchdog_check():
-    """看门狗短命模式：由计划任务触发，判活 → 读取证日志末行 → 该拉就拉 → 即退。
+    """看门狗短命模式：由计划任务（Windows）/ systemd user timer（Linux）触发，
+    判活 → 读取证日志末行 → 该拉就拉 → 即退。双平台同一流程（判据纯函数共享）。
     注意本进程不写普通 startup 行（会污染末行判据），只写 wd-check 审计行。"""
-    if not IS_WINDOWS:
-        return 0                 # M4：Linux 侧由 systemd timer 触发前恒死分支
     if _instance_alive():
         return 0
     tail = _log_tail_app_line()
@@ -1233,11 +1401,9 @@ class App:
         _crashlog("callback exception: " + "".join(traceback.format_exception(exc, val, tb)))
 
     def _watchdog_selfheal(self):
-        """自愈一致性：开关开但计划任务不在（用户在任务计划程序手删/换机搬运）→
+        """自愈一致性：开关开但看门狗不在（计划任务/systemd timer 被手删、换机搬运）→
         静默补注册。只在勾过看门狗时才查（默认关=零子进程开销）；失败仅落取证日志，
         绝不影响主窗。"""
-        if not IS_WINDOWS:
-            return               # M4：Linux 侧 systemd timer 自愈同批落地
         if not self.watchdog_enabled:
             return
         try:
@@ -2066,6 +2232,7 @@ def run_smoke():
         pass
     tmp = tempfile.mkdtemp(prefix="qt_smoke_")
     real_data = DATA_FILE
+    real_crash = CRASH_LOG                    # 平台缝检查要用原始落点（重定向前捕获）
     DATA_FILE = os.path.join(tmp, "tasks.json")
     CRASH_LOG = os.path.join(tmp, "qt_exit.log")
 
@@ -2096,37 +2263,40 @@ def run_smoke():
     check("crashlog pid/version", len(lines) == 2 and f"pid={os.getpid()}" in lines[0]
           and f"v{APP_VERSION}" in lines[0] and "FATAL:" in lines[1])
 
-    # 3 开机自启：命令形状 + scratch 键 roundtrip（绝不碰真实 Run 键）
-    cmd = _autostart_cmd()
-    check("autostart cmd shape", cmd.startswith('"') and cmd.endswith('" --collapsed')
-          and '" "' in cmd and ".pyw" in cmd and "pythonw" in cmd.lower())
-    scratch = r"Software\quad_todo_smoke_test"
-    try:
-        check("autostart initial off", not autostart_enabled(scratch))
-        autostart_enable(scratch)
-        check("autostart enable", autostart_enabled(scratch))
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, scratch, 0, winreg.KEY_READ) as k:
-            stored = winreg.QueryValueEx(k, AUTOSTART_NAME)[0]
-        check("autostart stored cmd", stored == cmd)
-        autostart_enable(scratch)                     # upsert（文件移动后重存自愈）
-        check("autostart upsert", autostart_enabled(scratch))
-        autostart_disable(scratch)
-        check("autostart disable", not autostart_enabled(scratch))
-        autostart_disable(scratch)                    # 幂等：键值已删，静默成功
-        check("autostart disable idempotent", not autostart_enabled(scratch))
-    finally:
+    # 3 开机自启：命令形状 + scratch 键 roundtrip（绝不碰真实 Run 键；winreg 直用段
+    # 仅 Windows——M5 双平台改造工单①随 M4 验证需求拉前处理）
+    if IS_WINDOWS:
+        cmd = _autostart_cmd()
+        check("autostart cmd shape", cmd.startswith('"') and cmd.endswith('" --collapsed')
+              and '" "' in cmd and ".pyw" in cmd and "pythonw" in cmd.lower())
+        scratch = r"Software\quad_todo_smoke_test"
         try:
-            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, scratch)
-        except OSError:
-            pass
+            check("autostart initial off", not autostart_enabled(scratch))
+            autostart_enable(scratch)
+            check("autostart enable", autostart_enabled(scratch))
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, scratch, 0, winreg.KEY_READ) as k:
+                stored = winreg.QueryValueEx(k, AUTOSTART_NAME)[0]
+            check("autostart stored cmd", stored == cmd)
+            autostart_enable(scratch)                     # upsert（文件移动后重存自愈）
+            check("autostart upsert", autostart_enabled(scratch))
+            autostart_disable(scratch)
+            check("autostart disable", not autostart_enabled(scratch))
+            autostart_disable(scratch)                    # 幂等：键值已删，静默成功
+            check("autostart disable idempotent", not autostart_enabled(scratch))
+        finally:
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, scratch)
+            except OSError:
+                pass
 
-    # 4 单实例互斥 + 看门狗判活（scratch 名，不与真实运行实例冲突）
+    # 4 单实例互斥 + 看门狗判活（scratch 名 + smoke 临时目录作锁件落点，不与真实
+    # 运行实例冲突；Linux 侧此处即 flock 行为的进程级双开预演）
     mname = f"quad_todo_smoke_{os.getpid()}"
-    check("mutex first", acquire_single_instance(mname) is True)
-    check("mutex second", acquire_single_instance(mname) is False)
+    check("mutex first", acquire_single_instance(mname, tmp) is True)
+    check("mutex second", acquire_single_instance(mname, tmp) is False)
     m2 = f"quad_todo_smoke_alive_{os.getpid()}"
-    check("alive none", _instance_alive(m2) is False)
-    check("alive held", (acquire_single_instance(m2), _instance_alive(m2))[1] is True)
+    check("alive none", _instance_alive(m2, tmp) is False)
+    check("alive held", (acquire_single_instance(m2, tmp), _instance_alive(m2, tmp))[1] is True)
 
     # 5 看门狗复活判据纯函数（6 态）
     check("revive no-log", wd_should_revive(None) is True)
@@ -2162,19 +2332,21 @@ def run_smoke():
         wf = False
     check("wd xml wellformed", wf)
 
-    # 8 schtasks roundtrip（scratch 平铺任务名、不武装触发器——自检零副作用，绝不触碰真实任务）
-    scratch_task = r"\quad_todo_smoke_watchdog"
-    try:
-        check("wd task initial absent", not watchdog_task_registered(scratch_task))
-        watchdog_task_enable(scratch_task, arm_triggers=False)
-        check("wd task created", watchdog_task_registered(scratch_task))
-        watchdog_task_enable(scratch_task, arm_triggers=False)
-        check("wd task upsert", watchdog_task_registered(scratch_task))
-    finally:
+    # 8 schtasks roundtrip（scratch 平铺任务名、不武装触发器——自检零副作用，绝不触碰
+    # 真实任务；仅 Windows：Linux 侧单元名固定，roundtrip 会碰真件，交给真机验收段）
+    if IS_WINDOWS:
+        scratch_task = r"\quad_todo_smoke_watchdog"
+        try:
+            check("wd task initial absent", not watchdog_task_registered(scratch_task))
+            watchdog_task_enable(scratch_task, arm_triggers=False)
+            check("wd task created", watchdog_task_registered(scratch_task))
+            watchdog_task_enable(scratch_task, arm_triggers=False)
+            check("wd task upsert", watchdog_task_registered(scratch_task))
+        finally:
+            watchdog_task_disable(scratch_task)
+        check("wd task removed", not watchdog_task_registered(scratch_task))
         watchdog_task_disable(scratch_task)
-    check("wd task removed", not watchdog_task_registered(scratch_task))
-    watchdog_task_disable(scratch_task)
-    check("wd task disable idempotent", not watchdog_task_registered(scratch_task))
+        check("wd task disable idempotent", not watchdog_task_registered(scratch_task))
 
     # 9 topmost 检测纯函数：非法句柄契约
     check("real topmost invalid hwnd", _is_real_topmost(0) is False and _is_real_topmost(None) is False)
@@ -2242,8 +2414,8 @@ def run_smoke():
           and _lang_from_env(None) == "en")
     check("system_lang sane", system_lang() in ("zh", "en"))
     check("crashlog platform seam",
-          (os.path.join(tempfile.gettempdir(), "") in CRASH_LOG) if IS_WINDOWS
-          else ("quad-todo" in CRASH_LOG and "/tmp" not in CRASH_LOG))
+          (os.path.join(tempfile.gettempdir(), "") in real_crash) if IS_WINDOWS
+          else ("quad-todo" in real_crash and "/tmp" not in real_crash))
     check("tk missing message has hint", "python3-tk" in _tk_missing_message())
 
     class _StubSelf:
@@ -2274,17 +2446,24 @@ def run_smoke():
     root = tk.Tk()
     app = App(root)
     sent = []
-    orig_geo = root.geometry
-    root.geometry = lambda s=None: (sent.append(s), orig_geo(s))[1] if s is not None else orig_geo()
+    # P-024 收敛目标随双窗机制走（M5 工单②：Linux=方案 A 的 pill_win，Windows=root）
+    if IS_WINDOWS:
+        tgt = root
+        orig_geo = root.geometry
+        root.geometry = lambda s=None: (sent.append(s), orig_geo(s))[1] if s is not None else orig_geo()
+    else:
+        tgt = app.pill_win
+        orig_geo = app.pill_win.geometry
+        app.pill_win.geometry = lambda s=None: (sent.append(s), orig_geo(s))[1] if s is not None else orig_geo()
     app.collapse()                       # 真实 collapse 路径（哨已在），模拟「吞枪」：宽度停在全窗
-    app.root.winfo_width = lambda: W
-    app.root.winfo_height = lambda: H
+    tgt.winfo_width = lambda: W
+    tgt.winfo_height = lambda: H
     app._converge_pill_geo()
     expect_geo = f"{int(app.pill_w)}x{PILL_H}+{root.winfo_screenwidth() - int(app.pill_w)}+{app._pos[1]}"
     check("P-024 resend on mismatch", len(sent) == 2 and sent[-1] == expect_geo
           and app._pending_pill_geo is True)          # 未到位：哨保持，下一拍再试
-    app.root.winfo_width = lambda: int(app.pill_w)
-    app.root.winfo_height = lambda: PILL_H
+    tgt.winfo_width = lambda: int(app.pill_w)
+    tgt.winfo_height = lambda: PILL_H
     app._converge_pill_geo()
     check("P-024 clears on converged", app._pending_pill_geo is False and len(sent) == 2)
     app._pending_pill_geo = True
@@ -2358,6 +2537,45 @@ def run_smoke():
     check("evdev parse partial buffer safe", not _evdev_data_has_motion(
         struct.pack("=2QHHi", 0, 0, 2, 0, 5)[:-3]))
 
+    # 16 P-026 M4 flock 互斥 + systemd 看门狗单元（纯函数跨平台；flock 行为断言仅 Linux）
+    check("flock lock path", _flock_lock_path("quad_todo_singleton", "/run/user/1000").replace("\\", "/")
+          == "/run/user/1000/quad_todo_singleton.lock"
+          and _flock_lock_path("quad_todo_demo_abc123", "/run/u").replace("\\", "/")
+          == "/run/u/quad_todo_demo_abc123.lock")          # os.path.join 分隔符随平台，断言归一化比对
+    svc = _wd_service_unit("/usr/bin/python3", "/home/u/qt/quad_todo.pyw",
+                           "/home/u/.local/state/quad-todo/session.env")
+    check("wd service unit shape", svc.startswith("[Unit]")
+          and 'ExecStart="/usr/bin/python3" "/home/u/qt/quad_todo.pyw" --watchdog-check' in svc
+          and "Type=oneshot" in svc
+          and "EnvironmentFile=-/home/u/.local/state/quad-todo/session.env" in svc
+          and "KillMode=none" in svc)
+    tim = _wd_timer_unit(WATCHDOG_INTERVAL_MIN)
+    check("wd timer unit shape", tim.startswith("[Unit]")
+          and f"OnBootSec={WATCHDOG_INTERVAL_MIN}min" in tim
+          and f"OnUnitActiveSec={WATCHDOG_INTERVAL_MIN}min" in tim
+          and "WantedBy=timers.target" in tim)
+    check("session env snapshot pure", _session_env_content({}) == ""
+          and _session_env_content({"DISPLAY": ":0", "IGNORED": "x", "XAUTHORITY": "/x/.mutter"})
+              == "DISPLAY=:0\nXAUTHORITY=/x/.mutter\n")
+    if IS_LINUX:
+        # flock 行为断言（Windows 无 fcntl）：全走 scratch 名 + 仿真 runtime 目录，
+        # 绝不触碰生产锁件；占用/开放失败两条 fail 语义都要实测
+        rt = os.path.join(tmp, "runtime")
+        os.makedirs(rt, exist_ok=True)
+        m3 = f"quad_todo_smoke_flock_{os.getpid()}"
+        check("flock first", acquire_single_instance(m3, rt) is True)
+        check("flock second busy", acquire_single_instance(m3, rt) is False)
+        check("flock alive held", _instance_alive(m3, rt) is True)
+        check("flock alive fresh", _instance_alive(m3 + "_x", rt) is False)
+        check("flock file persists (no unlink)", os.path.exists(_flock_lock_path(m3, rt)))
+        rt_ro = os.path.join(tmp, "runtime_ro")
+        os.makedirs(rt_ro, exist_ok=True)
+        os.chmod(rt_ro, 0o500)                       # 锁件开不出：acquire fail-open / alive fail-closed
+        m4 = f"quad_todo_smoke_flockro_{os.getpid()}"
+        check("flock open-fail fail-open", acquire_single_instance(m4, rt_ro) is True)
+        check("flock open-fail fail-closed alive", _instance_alive(m4, rt_ro) is True)
+        os.chmod(rt_ro, 0o700)
+
     passed = sum(1 for _n, ok in results if ok)
     for name, ok in results:
         print(f"  {'PASS' if ok else 'FAIL'}  {name}")
@@ -2381,6 +2599,8 @@ def main():
     if not acquire_single_instance(mutex_name):
         _crashlog("exit: mutex busy (another instance already running)")
         return                   # 已有实例在跑（自启的那枚药丸就在右缘）——静默退出
+    if not IS_WINDOWS:
+        _write_session_env()     # M4：systemd 看门狗复活实例的环境注入源（有显示环境才写）
     try:
         root = tk.Tk()
         app = App(root)
