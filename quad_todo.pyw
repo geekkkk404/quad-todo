@@ -13,6 +13,7 @@ import ctypes
 import hashlib
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -365,6 +366,98 @@ def _wheel_steps(delta=0, num=0):
     if num in (4, 5):
         return -1 if num == 4 else 1
     return -delta // 120
+
+
+# ---------------------------------------------------------------- Linux 指针运动证人（P-029）
+# 环境真理（P-029 实验一 X99 实锤）：Xwayland 的指针只在光标位于 X 窗口上时才存在——
+# 光标移入原生 Wayland 面（桌面/原生应用）后，XQueryPointer 冻结在离窗前旧值、
+# <Leave>/<Enter> crossing 事件零投递、XI2 RawMotion 同样为零（95s 仅 4 个且全部落在
+# 掠过 X 窗口的瞬间）。X 协议内无真相可读，唯一仍流动真实指针运动的通道是内核 evdev
+# （/dev/input/event*，需 input 组或 uaccess 授权；不可读时恒 False 优雅降级——
+# 折叠退化为仅新鲜轮询 + <Leave> 双通道）。证人只解析 type/code 计数轴运动，
+# 不读任何值内容（键盘 EV_KEY 事件逐字节忽略）。
+_EVDEV_FMT = "=2QHHi"      # input_event：timeval(2×long) + u16 type + u16 code + s32 value
+_EVDEV_POS_CODES = {(2, 0), (2, 1), (2, 2),          # REL_X/Y/Z
+                    (3, 0), (3, 1),                  # ABS_X/Y
+                    (3, 0x35), (3, 0x36)}            # ABS_MT_POSITION_X/Y（触摸板/屏）
+# 滚轮 REL_WHEEL=8 刻意排除：悬停窗内滚轮滚动不该触发折叠
+
+_evdev_fds = None         # None=未初始化；[]=不可用（无权限/无设备）；其余=open fd 列表
+
+
+def _evdev_open_all():
+    fds = []
+    if struct.calcsize(_EVDEV_FMT) != 24:                # 非 x86_64 布局：证人不可用
+        return fds
+    try:
+        names = os.listdir("/dev/input")
+    except OSError:
+        return fds
+    for name in sorted(names):
+        if not name.startswith("event"):
+            continue
+        try:
+            fds.append(os.open(os.path.join("/dev/input", name),
+                               os.O_RDONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+    return fds
+
+
+def _evdev_data_has_motion(data):
+    """解析 input_event 块 → 是否含指针轴运动（纯函数，smoke 喂合成 buffer 覆盖）。
+    iter_unpack 产出 5 元组 (tv_sec, tv_usec, type, code, value)——元数写错只会在
+    第一批真实内核数据到达时炸（Windows 无 /dev/input 测不到），故独立成纯函数。"""
+    for _tv, _tu, etype, ecode, _val in struct.iter_unpack(
+            _EVDEV_FMT, data[:len(data) // 24 * 24]):
+        if (etype, ecode) in _EVDEV_POS_CODES:
+            return True
+    return False
+
+
+def _evdev_motion():
+    """自上次调用以来内核侧是否有指针轴运动（纯谓词，逐拍抽干 fd 防缓冲堆积）。"""
+    global _evdev_fds
+    if _evdev_fds is None:
+        _evdev_fds = _evdev_open_all()
+        _crashlog("evdev witness: %d device(s)%s"
+                  % (len(_evdev_fds),
+                     "" if _evdev_fds else " (unavailable — degrade)"))
+    saw = False
+    for fd in list(_evdev_fds):
+        try:
+            while True:
+                try:
+                    data = os.read(fd, 4096)
+                except BlockingIOError:
+                    break                 # EAGAIN＝本拍无新数据，正常空闲（勿当设备错误）
+                if not data:
+                    break
+                if _evdev_data_has_motion(data):
+                    saw = True
+        except OSError:
+            try:                          # 设备拔出：剔除本 fd，不连坐其他设备
+                os.close(fd)
+            except OSError:
+                pass
+            _evdev_fds.remove(fd)
+    return saw
+
+
+def _linux_fold_decision(fresh, inside, motion, stale_ticks, outside_ticks):
+    """Linux 折叠决策纯函数（P-029，smoke 真值表覆盖）。返回 'fresh' / 'witness' / ''。
+    fresh=本拍 XQueryPointer 读数有变化（X 真看见了运动，读数可信）；
+    inside=按当前读数指针在本窗内；motion=evdev 证人本拍见到指针轴运动；
+    stale_ticks=连续冻结拍数；outside_ticks=连续新鲜离窗拍数。
+    冻结拍读数虽可能是「离窗前旧值」（谎报 inside），但 motion+冻结满 2 拍
+    ⇒ 指针在原生面上 ⇒ 必不在本窗 ⇒ 折叠；闲置（无 fresh 无 motion）永不折叠。"""
+    if fresh:
+        if inside:
+            return ""
+        return "fresh" if outside_ticks >= 3 else ""
+    if motion and stale_ticks >= 2:
+        return "witness"
+    return ""
 
 
 def load_data():
@@ -1115,10 +1208,13 @@ class App:
         self._watchdog_selfheal()
         self._out_latched = False   # 指针已真实离窗（Leave 事件闩——Linux 折叠驱动）
         self._leave_timer = None
+        self._last_poll_ptr = None  # P-029：上拍 XQueryPointer 读数（新鲜度门控）
+        self._stale_ticks = 0       # P-029：X 连续冻结拍数（证人触发需 ≥2）
         if not IS_WINDOWS:
-            # Linux 折叠改事件驱动（M3 验收实锤：真实指针移入原生 Wayland 面后
-            # XQueryPointer 坐标冻结在旧值——轮询以为「指针还在窗内」永不折叠，
-            # 迟到 5min57s 实录；跨窗事件由合成器投递，坐标是事件自带真值）
+            # Linux 折叠双通道（P-029 实验一定案）：①<Leave>/<Enter> 仅在 X 窗口间
+            # 跨越时投递（X↔X 可信）；②光标入原生 Wayland 面（桌面/原生应用）后 X
+            # 全面失明——坐标冻结、crossing 事件零投递、XI2 RawMotion 同死，该场景
+            # 由 _poll 的「新鲜度门控轮询 + 内核 evdev 运动证人」兜底。
             root.bind("<Leave>", self._on_root_leave)
             root.bind("<Enter>", self._on_root_enter)
         if not IS_WINDOWS:
@@ -1832,6 +1928,9 @@ class App:
         self.root.geometry(f"{w}x{PILL_H}+{sw - w}+{self._pos[1]}")
 
     def _poll(self):
+        # 心跳先重挂（P-029 教训：回调异常若发生在重挂之前＝整条轮询链死亡——
+        # 悬停展开/证人/折叠全灭而点击路径存活，正是「点击才展开、永不折回」的根因）
+        self.root.after(250, self._poll)
         # P-027/M3 折叠守卫自愈（Linux 丢事件环境的机制无关兜底，Windows 零改动）：
         # 指针连续离窗 10s 取证一行「哪个守卫粘住了」、12s 强制放行。真实拖拽/弹窗
         # 交互中指针必在窗或弹窗上（inside=True 归零计时），永不误触发；_modal_open
@@ -1879,14 +1978,40 @@ class App:
                     # 鼠标停在药丸位置不动时保持收起，避免弹跳循环
                     self.expand()
             elif not IS_LINUX:
-                # Windows：坐标轮询折叠（可靠）。Linux：真实指针入原生 Wayland 面后
-                # XQueryPointer 坐标冻结（M3 验收实锤）——折叠改由 <Leave> 事件驱动
-                # （_leave_collapse），轮询不再参与折叠决策
+                # Windows：坐标轮询折叠（可靠，指针坐标恒新鲜）
                 self._outside += 1
                 if self._outside >= 3 and not self.collapsed:  # 约 750ms 后折叠
                     self._outside = 0
                     self.collapse()
-        self.root.after(250, self._poll)
+            if IS_LINUX:
+                # P-029 冻结环境折叠决策（实验一定案：光标入原生 Wayland 面后 X 全面
+                # 失明——坐标冻结/事件零投递/XI2 RawMotion 同死）。真相仅剩两路：
+                # ①读数有变化=fresh，X 真看见了运动，轮询语义可信（离窗 3 拍折叠）；
+                # ②evdev 证人见轴运动而 X 冻结满 2 拍 ⇒ 指针在原生面上 ⇒ 必不在本窗。
+                # 闲置（无 fresh 无 motion）永不折叠——语义与 Windows 对齐。
+                px, py = self.root.winfo_pointerx(), self.root.winfo_pointery()
+                fresh = (self._last_poll_ptr is not None
+                         and (px, py) != self._last_poll_ptr)
+                self._last_poll_ptr = (px, py)
+                motion = _evdev_motion()
+                if fresh:
+                    self._stale_ticks = 0
+                else:
+                    self._stale_ticks += 1
+                if fresh and not inside:
+                    self._outside += 1      # 与 Windows 轮询计数同拍语义
+                verdict = ("" if self.collapsed
+                           else _linux_fold_decision(fresh, inside, motion,
+                                                     self._stale_ticks,
+                                                     self._outside))
+                if verdict == "fresh":
+                    self._outside = 0
+                    _crashlog("fold: poll fresh-outside (linux)")
+                    self.collapse()
+                elif verdict == "witness":
+                    self._stale_ticks = 0
+                    _crashlog("fold: evdev motion-while-frozen (linux)")
+                    self.collapse()
 
     def _bind_drag(self, widget):
         widget.bind("<Button-1>", self._drag_start)
@@ -2213,6 +2338,25 @@ def run_smoke():
     check("EN audit no CJK residue", len(texts) > 20
           and not any(cjk.search(t) for t in texts if t and t not in exempt))
     globals()["_LANG"] = "zh"            # 还原，不影响同进程后续断言
+
+    # P-029 Linux 折叠决策真值表（冻结环境：fresh=读数变化 / motion=evdev 轴运动）
+    _d = _linux_fold_decision
+    check("fold: fresh-outside x3 collapses", _d(True, False, False, 0, 3) == "fresh")
+    check("fold: fresh-outside x2 waits", _d(True, False, False, 0, 2) == "")
+    check("fold: fresh-inside never collapses", _d(True, True, False, 0, 5) == "")
+    check("fold: witness fires at stale2+motion", _d(False, True, True, 2, 0) == "witness")
+    check("fold: witness needs 2 stale ticks", _d(False, True, True, 1, 0) == "")
+    check("fold: idle frozen waits", _d(False, True, False, 9, 0) == "")
+    check("fold: fresh outranks witness", _d(True, False, True, 0, 1) == "")
+    check("fold: evdev struct 24B", struct.calcsize("=2QHHi") == 24)
+    check("evdev parse REL motion", _evdev_data_has_motion(
+        struct.pack("=2QHHi", 0, 0, 2, 0, 5)))
+    check("evdev parse EV_KEY ignored", not _evdev_data_has_motion(
+        struct.pack("=2QHHi", 0, 0, 1, 30, 5)))
+    check("evdev parse REL_WHEEL ignored", not _evdev_data_has_motion(
+        struct.pack("=2QHHi", 0, 0, 2, 8, 1)))
+    check("evdev parse partial buffer safe", not _evdev_data_has_motion(
+        struct.pack("=2QHHi", 0, 0, 2, 0, 5)[:-3]))
 
     passed = sum(1 for _n, ok in results if ok)
     for name, ok in results:
