@@ -321,11 +321,14 @@ MENU_ACTIVE_BG, MENU_ACTIVE_FG = "#2f3640", "#ffffff"  # 悬停反色（同标�
 # topmost 自愈（P-020）：Tk 的 -topmost 读取返回内部缓存，外部 SetWindowPos 降级后
 # 仍报 True（探针实测），检测必须读真实样式位；治愈用 attributes(True) 即可（实测
 # 缓存态下也真发 SetWindowPos，不带激活、不动几何）。ctypes 为标准库，零依赖铁律无涉。
-# P-026 M1 骨架：user32 仅 Windows 加载（Linux 侧 _u32=None，调用点全有 IS_WINDOWS 守卫；
-# M5 落 Linux 检测路径——xprop 外读真值 / dock 型由 WM 保证置顶）。
+# P-026 M5 已落 Linux 检测路径（_ensure_topmost_linux）：真值=xprop 外读 _NET_WM_STATE
+# （Tk -topmost 在 X11 回读恒 False，Spike A「缓存不可信」X11 版）；fork 子进程不能
+# 每 250ms 一来，降频 _TOPMOST_CHECK_BEATS 拍一探；dock 型药丸由 WM 保证置顶不探
+# （Spike E panel 待遇），退化托管窗与主窗同路径。
 GA_ROOT = 2
 GWL_EXSTYLE = -20
 WS_EX_TOPMOST = 0x8
+_TOPMOST_CHECK_BEATS = 40   # Linux xprop 探测降频：40×250ms=10s 一探（fork 子进程不能每拍来）
 
 
 class _POINT(ctypes.Structure):
@@ -533,6 +536,36 @@ def _lost_topmost_band(hwnd, x, y, w, h):
         return not (ex & WS_EX_TOPMOST)
     except Exception:
         return False
+
+
+def _parse_net_wm_state(text):
+    """纯函数（P-026 M5）：xprop _NET_WM_STATE 输出 → EWMH 状态原子集合。形如
+    '_NET_WM_STATE(ATOM) = _NET_WM_STATE_ABOVE, _NET_WM_STATE_SKIP_TASKBAR'；
+    只认属性行（键名开头），其他行的值里混入同名原子不误收；「not found.」
+    （无等号）/空文本 → 空集（状态未设）。"""
+    atoms = set()
+    for line in text.splitlines():
+        if not line.startswith("_NET_WM_STATE") or "=" not in line:
+            continue
+        for tok in line.split("=", 1)[1].replace(",", " ").split():
+            if tok.startswith("_NET_WM_STATE_"):
+                atoms.add(tok)
+    return frozenset(atoms)
+
+
+def _linux_wm_states(wid):
+    """xprop 外读窗口 _NET_WM_STATE（Linux topmost 真值——Tk attributes("-topmost")
+    在 X11 回读恒 False（Spike A「缓存不可信」X11 版），必须问系统本人）。
+    xprop 缺失/超时/查询失败 → None（判不出，调用方放弃本拍，绝不盲目动手——
+    重申有 z 序副作用，P-020 教训同源）。"""
+    try:
+        p = subprocess.run(["xprop", "-id", f"0x{int(wid):x}", "_NET_WM_STATE"],
+                           capture_output=True, timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if p.returncode != 0:
+        return None
+    return _parse_net_wm_state(p.stdout.decode("utf-8", errors="replace"))
 
 
 # ---------------------------------------------------------------- 单实例互斥（防双开 + 看门狗判活）
@@ -1325,6 +1358,7 @@ class App:
         self._add_cancel = None        # 正在打开的快速添加输入框的取消函数
         self._top_hwnd = None          # 主窗顶层 HWND（惰性解析，topmost 自愈用，P-020）
         self._band_loss_logged = False  # 带掉取证日志的每事件闩（健康拍复位，防洪）
+        self._top_beat = 0             # Linux xprop 探测降频计数（_TOPMOST_CHECK_BEATS 一探，M5）
         self._tips = []                # 全部 tooltip Toplevel：映射中暂停自愈，防重申把 tooltip 盖住
         self._modal_open = False       # 模态弹窗可视锚（Linux 折叠守卫自愈的豁免条件，M3）
         self._stuck_out = 0            # 指针连续离窗拍数（守卫粘住自愈的计时器，M3）
@@ -1352,7 +1386,15 @@ class App:
         if not IS_WINDOWS:
             self.pill_win = tk.Toplevel(root)
             self.pill_win.withdraw()    # 折叠时才亮
-            self.pill_win.attributes("-type", "dock")
+            self._pill_dock_ok = True   # M5：dock 型成立与否（退化托管窗时 topmost 探针要接管药丸）
+            try:
+                self.pill_win.attributes("-type", "dock")
+            except tk.TclError:
+                # 非 EWMH WM（不吃 _NET_WM_WINDOW_TYPE）或 Tk 拒设：退化托管窗，置顶
+                # 只剩 ABOVE 属性——落一条结构化降级记录（尸检可见），探针列表接管药丸
+                self._pill_dock_ok = False
+                _crashlog("pill: -type dock rejected -> managed fallback "
+                          "(topmost via ABOVE only, probe takes over)")
             self.pill_win.attributes("-topmost", True)
         self._make_icon()
 
@@ -1961,6 +2003,7 @@ class App:
             self.root.attributes("-alpha", 0.94)
         else:
             self.root.focus_force()      # 托管窗标准激活兜底（点击聚焦为主路径）
+            self.root.attributes("-topmost", True)   # M5：折叠隐藏期 mutter 可能丢 ABOVE，上屏瞬间重申（no-op 当健康）
             _crashlog("expand (linux)")  # P-027 取证：状态转换留痕（死亡根因协议同向）
 
     def _update_pill(self):
@@ -2030,7 +2073,8 @@ class App:
         # ③健康→不动。治愈走 attributes(True)——缓存态下也会真发 SetWindowPos，不带
         # 激活、不动几何；带内被置顶邻居盖住不在此列（刻意容忍，勿在此抢带顶）。
         if not IS_WINDOWS:
-            return               # P-026 M5：Linux 检测路径（xprop 外读真值 / dock 型 WM 保证置顶）
+            self._ensure_topmost_linux()
+            return
         if self._top_hwnd is None:
             hwnd = _u32.GetAncestor(self.root.winfo_id(), GA_ROOT)
             if not hwnd:
@@ -2051,12 +2095,60 @@ class App:
         except tk.TclError:
             pass
 
+    def _ensure_topmost_linux(self):
+        # P-026 M5：Linux 检测路径——真值=xprop 外读 _NET_WM_STATE（Tk 缓存不可信），
+        # dock 型药丸由 WM 保证置顶不探（Spike E），退化托管窗与主窗同探。每
+        # _TOPMOST_CHECK_BEATS 拍（10s）才 fork 一次 xprop；探针失败（缺失/超时）当
+        # 「判不出」放弃本拍——绝不因读不到就盲目重申（z 序副作用，P-020 教训同源）。
+        # ABOVE 缺失时 attributes(True) 重申：EWMH add 已置顶态=WM 侧 no-op，健康路径零扰动。
+        # 只探映射中的窗（真机实证：mutter 撤窗即删 _NET_WM_STATE 属性，探撤下窗=
+        # 恒空集=伪自愈）；隐藏期丢的 ABOVE 由 expand() 上屏瞬间重申兜住。
+        self._top_beat = (self._top_beat + 1) % _TOPMOST_CHECK_BEATS
+        if self._top_beat:
+            return
+        targets = [("root", self.root)]
+        if (self.pill_win is not None and not self._pill_dock_ok
+                and self.pill_win.winfo_ismapped()):
+            targets.append(("pill", self.pill_win))
+        healed = []
+        for name, win in targets:
+            if not win.winfo_ismapped():
+                continue
+            try:
+                states = _linux_wm_states(win.winfo_id())
+                if states is not None and "_NET_WM_STATE_ABOVE" not in states:
+                    win.attributes("-topmost", True)
+                    healed.append(name)
+            except tk.TclError:
+                continue
+        if healed:
+            if not self._band_loss_logged:
+                _crashlog("topmost state-loss detected (xprop): %s -> re-assert"
+                          % ",".join(healed))
+                self._band_loss_logged = True
+        else:
+            self._band_loss_logged = False
+
     def _clamp_into_screen(self):
         # 越界自愈（dq U-006 方案 B 同机制）：RDP 换客户端/重连、竖横屏切换导致
         # 会话分辨率变化后，按旧屏宽算出的窗口坐标整体滞留屏外（2026-11-20 用户
         # 实测：多机 RDP 场景药丸消失于屏外）。屏宽用实时值（Tk 随会话自动跟上）；
         # 全串 geometry 重发——dq 在册教训：紧跟 geometry 请求的首 call 可能被吞，
         # 自愈收敛式（越界持续为真则每 250ms 重发），实测第二拍必落地。
+        # P-026 M5：Linux 折叠态可见面=pill_win（root 已藏起），钳制目标随可见窗走，
+        # y 记忆同步后展开不跳高；Windows 单窗同体，原路径零变化。
+        if not IS_WINDOWS and self.collapsed and self.pill_win is not None:
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
+            w = self.pill_win.winfo_width()
+            h = self.pill_win.winfo_height()
+            x = self.pill_win.winfo_x()
+            y = self.pill_win.winfo_y()
+            if x < 0 or y < 0 or x + w > sw or y + h > sh:
+                nx, ny = _clamp_xy(x, y, w, h, sw, sh)
+                self.pill_win.geometry(f"{w}x{h}+{nx}+{ny}")
+                self._pos[1] = ny
+            return
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
         w = self.root.winfo_width()
@@ -2575,6 +2667,17 @@ def run_smoke():
         check("flock open-fail fail-open", acquire_single_instance(m4, rt_ro) is True)
         check("flock open-fail fail-closed alive", _instance_alive(m4, rt_ro) is True)
         os.chmod(rt_ro, 0o700)
+
+    # 17 P-026 M5 Linux topmost 真值解析（纯函数跨平台；xprop 探针在缺位平台优雅 None）
+    check("net-wm-state parse two atoms", _parse_net_wm_state(
+        "_NET_WM_STATE(ATOM) = _NET_WM_STATE_ABOVE, _NET_WM_STATE_SKIP_TASKBAR\n")
+        == frozenset({"_NET_WM_STATE_ABOVE", "_NET_WM_STATE_SKIP_TASKBAR"}))
+    check("net-wm-state parse empty/notfound",
+          _parse_net_wm_state("_NET_WM_STATE(ATOM) =\n") == frozenset()
+          and _parse_net_wm_state("_NET_WM_STATE:  not found.\n") == frozenset()
+          and _parse_net_wm_state("") == frozenset()
+          and _parse_net_wm_state("WM_STATE(ATOM) = _NET_WM_STATE_ABOVE\n") == frozenset())
+    check("linux wm states probe fail-safe", _linux_wm_states(0x1) is None)
 
     passed = sum(1 for _n, ok in results if ok)
     for name, ok in results:
