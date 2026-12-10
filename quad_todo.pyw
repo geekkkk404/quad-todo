@@ -973,9 +973,11 @@ class PseudoMenu(tk.Toplevel):
                 c.destroy()
             for entry in entries:
                 if entry[0] == "__head__":
+                    # 两值 pady 属 pack 语法，Label 自身 -pady 只吃单值（M3 验收 Bug B：
+                    # 元组写法 TclError "bad screen distance" 被 show 的兜底吞掉＝菜单无声消失）
                     tk.Label(self, text=entry[1], bg=MENU_BG, fg="#999999",
-                             font=(_FONT_FAMILY, 8), anchor="w", padx=12,
-                             pady=(5, 1)).pack(fill="x")
+                             font=(_FONT_FAMILY, 8), anchor="w", padx=12).pack(
+                        fill="x", pady=(5, 1))
                     continue
                 label, cmd = entry
                 row = tk.Label(self, text=label, bg=MENU_BG, fg=MENU_FG,
@@ -1006,8 +1008,11 @@ class PseudoMenu(tk.Toplevel):
             self.wait_visibility()
             self.focus_set()
             app._menu_open = True    # P-014 同语义：菜单开着，暂停自动折叠
-        except tk.TclError:
-            # 竞态兜底：撤下收场，绝不让 TclError 逃出回调；壳保留供复用
+        except tk.TclError as e:
+            # 竞态兜底：撤下收场，绝不让 TclError 逃出回调；壳保留供复用。
+            # 红线修正：吞掉必须留痕（M3 验收 Bug B——pady 元组写法的 TclError 被
+            # 此处静默吞掉＝「右键毫无反应」且零日志，排查多花一轮）
+            _crashlog("pseudo menu show failed: %s" % e)
             self.app._menu_open = False
             try:
                 self.withdraw()
@@ -1109,7 +1114,16 @@ class App:
         root.protocol("WM_DELETE_WINDOW", self.quit)
         root.after(250, self._poll)
         self._watchdog_selfheal()
+        self._out_latched = False   # 指针已真实离窗（Leave 事件闩——Linux 折叠驱动）
+        self._leave_timer = None
         if not IS_WINDOWS:
+            # Linux 折叠改事件驱动（M3 验收实锤：真实指针移入原生 Wayland 面后
+            # XQueryPointer 坐标冻结在旧值——轮询以为「指针还在窗内」永不折叠，
+            # 迟到 5min57s 实录；跨窗事件由合成器投递，坐标是事件自带真值）
+            root.bind("<Leave>", self._on_root_leave)
+            root.bind("<Enter>", self._on_root_enter)
+        if "--smoke" in sys.argv:
+            root.after(500, root.destroy)
             root.update()               # 物化真实 X 窗（winfo_id 映射前是占位 id，P-027）
             _motif_undecorate(root)     # 方案 A 主窗去装饰（mutter 读 _MOTIF_WM_HINTS）
         if "--smoke" in sys.argv:
@@ -1673,6 +1687,10 @@ class App:
         y = max(0, min(self._pos[1], self.root.winfo_screenheight() - H))
         self._pos = [x, y]
         self.root.geometry(f"{W}x{H}+{x}+{y}")
+        self._out_latched = False       # 指针已回窗（Linux 事件闩复位）
+        if self._leave_timer:
+            self.root.after_cancel(self._leave_timer)
+            self._leave_timer = None
         if IS_WINDOWS:
             self.root.attributes("-alpha", 0.94)
         else:
@@ -1693,15 +1711,45 @@ class App:
         else:
             self.pill_hot.pack_forget()
 
-    def _pointer_inside(self):
-        w = self.root.winfo_containing(self.root.winfo_pointerx(),
-                                       self.root.winfo_pointery())
+    def _inside_by_coords(self, px, py):
+        w = self.root.winfo_containing(px, py)
         while w is not None:
             if w is self.root:
                 return True
             parent = w.winfo_parent()
             w = self.root.nametowidget(parent) if parent else None
         return False
+
+    def _pointer_inside(self):
+        return self._inside_by_coords(self.root.winfo_pointerx(),
+                                      self.root.winfo_pointery())
+
+    def _on_root_leave(self, event):
+        # 真实指针离窗（事件坐标是 crossing 自带真值，不受坐标冻结影响；
+        # 内部子窗间移动 inferior crossing 的坐标也新鲜，包含判定可放心放行）
+        if self.collapsed:
+            return
+        if self._inside_by_coords(event.x_root, event.y_root):
+            return
+        self._out_latched = True
+        if not self._leave_timer:
+            self._leave_timer = self.root.after(750, self._leave_collapse)
+
+    def _on_root_enter(self, _event):
+        self._out_latched = False
+        if self._leave_timer:
+            self.root.after_cancel(self._leave_timer)
+            self._leave_timer = None
+
+    def _leave_collapse(self):
+        self._leave_timer = None
+        if not self._out_latched or self.collapsed or not self.auto.get():
+            return
+        if self._pressing or self._editing or self._menu_open or self._modal_open:
+            # 守卫占用（弹窗/伪菜单开着）：挂起重试——守卫解除即自动完成折叠
+            self._leave_timer = self.root.after(750, self._leave_collapse)
+            return
+        self.collapse()
 
     def _press_mark(self, _):
         self._pressing = True
@@ -1826,7 +1874,10 @@ class App:
                     # 指针自上次折叠后挪动过才算"悬停"：
                     # 鼠标停在药丸位置不动时保持收起，避免弹跳循环
                     self.expand()
-            else:
+            elif not IS_LINUX:
+                # Windows：坐标轮询折叠（可靠）。Linux：真实指针入原生 Wayland 面后
+                # XQueryPointer 坐标冻结（M3 验收实锤）——折叠改由 <Leave> 事件驱动
+                # （_leave_collapse），轮询不再参与折叠决策
                 self._outside += 1
                 if self._outside >= 3 and not self.collapsed:  # 约 750ms 后折叠
                     self._outside = 0
