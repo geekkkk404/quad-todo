@@ -82,7 +82,7 @@ except ImportError:
     sys.stderr.write(_tk_missing_message())
     raise SystemExit(1)
 
-APP_VERSION = "0.9"
+APP_VERSION = "1.0"
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(APP_DIR, "tasks.json")
