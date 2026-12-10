@@ -1079,12 +1079,11 @@ class App:
         root.title(tr("app_title"))
         if IS_WINDOWS:
             root.overrideredirect(True)
-        else:
-            # P-027 二轮（2026-12-09）：方案 B（单 dock 窗双态）被真机生态反噬——dock 窗
-            # 兼任主窗时焦点/IME(fcitx5)/菜单全线病变，两次全桌面冻结（详见 P-027）。
-            # 改方案 A：主窗=普通托管窗（MOTIF hints 去装饰；点击聚焦/IME/对话框全走
-            # 标准应用路径），dock 型只留给药丸（零交互面，悬停展开纯靠位置轮询）。
-            _motif_undecorate(root)
+        # Linux（P-027 二轮）：方案 B（单 dock 窗双态）被真机生态反噬——dock 窗兼任
+        # 主窗时焦点/IME(fcitx5)/菜单全线病变，两次全桌面冻结（详见 P-027）。改方案 A：
+        # 主窗=普通托管窗（MOTIF hints 去装饰；点击聚焦/IME/对话框全走标准应用路径），
+        # dock 型只留给药丸（零交互面，悬停展开纯靠位置轮询）。
+        # 去装饰调用在 __init__ 末尾（root.update() 物化之后）
         root.attributes("-topmost", True)
         root.attributes("-alpha", 0.94)
         root.configure(bg="#f2f3f5")
@@ -1122,10 +1121,15 @@ class App:
             # 迟到 5min57s 实录；跨窗事件由合成器投递，坐标是事件自带真值）
             root.bind("<Leave>", self._on_root_leave)
             root.bind("<Enter>", self._on_root_enter)
-        if "--smoke" in sys.argv:
-            root.after(500, root.destroy)
+        if not IS_WINDOWS:
             root.update()               # 物化真实 X 窗（winfo_id 映射前是占位 id，P-027）
             _motif_undecorate(root)     # 方案 A 主窗去装饰（mutter 读 _MOTIF_WM_HINTS）
+            # 撤下→重映射一轮：mutter 挂框时机与属性写入存在赛跑（268942 实例标题栏
+            # 回归＝属性后到、框先挂上且不重算）——重映射后 mutter 重挂框必重读属性，
+            # 去装饰确定性生效（M3 验收「标题栏回归」的根因：一次编辑碰撞曾把本段
+            # 挤进 --smoke 分支＝正常启动永不执行）
+            root.withdraw()
+            root.deiconify()
         if "--smoke" in sys.argv:
             root.after(500, root.destroy)
 
